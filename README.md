@@ -1,6 +1,6 @@
 # MCPHub (v2.0.0)
 
-基于 Python 3.10+ 纯标准库实现的本地 stdio MCP 网关，提供通用网页检索、网页正文提取、编程文档检索以及同花顺 iFinD 金融数据接入能力，并内置提供商故障回退、配额冷却与安全边界防护。
+基于 Python 3.10+ 纯标准库实现的本地 stdio MCP 网关，提供通用网页检索、网页正文提取、编程文档检索以及同花顺 iFinD / 万得 Wind 金融数据接入能力，并内置提供商故障回退、配额冷却与安全边界防护。
 
 ## 工具
 
@@ -21,12 +21,20 @@
 - `ifind_list_tools`：查询指定 iFinD 数据域下可用的工具名称与参数 Schema（支持内存缓存与 `refresh` 强制刷新）。
 - `ifind_call_tool`：调用指定 iFinD 数据域下的具体金融数据工具（行情、财务、基金、宏观 EDB、新闻、债券、期货、全球股票、指数、企业及法律数据等）。
 
+### 万得 Wind 金融数据 (`config/providers/wind.json`)
+
+通过 `remote_mcp_v3` 模式（Streamable HTTP MCP v3 / `search-call-v1` 协议）接入万得 Wind AI FinMarket 金融数据服务（覆盖 A 股、全球股票、基金/ETF、指数、债券、宏观 EDB、公告、新闻及分析工具）：
+
+- `wind_search_tools`：通过自然语言问题检索可用的 Wind 金融数据工具名称与参数 Schema（`top_k` 支持 1–10）。
+- `wind_call_tool`：调用 `wind_search_tools` 返回的具体 Wind 金融数据工具，传入标准 JSON 对象参数即可，网关自动处理 Wind v3 参数序列化与调用超时重试。
+
 ## 配置与启动
 
 1. 复制 `config/.env.example` 为 `config/.env`，按需填入对应服务的 Key / Token（仅启用所需能力即可）：
    - 网页检索/提取：`EXA_API_KEY`、`ANYSEARCH_API_KEY`、`TAVILY_API_KEY`、`JINA_API_KEY`、`BOCHA_API_KEY`
    - 编程文档检索：`CONTEXT7_API_KEY`
    - 同花顺金融数据：`IFIND_MCP_TOKEN`
+   - 万得 Wind 金融数据：`WIND_API_KEY`
 2. **使用管理控制台（推荐，Windows）**：
    双击运行 [MCPHub服务管理面板.bat](MCPHub服务管理面板.bat)（或执行 `python -m mcp_gateway.console`），可一键生成含本机真实绝对路径的 Hermes Desktop 挂载配置（YAML / JSON）、启动 GUI 能力配置向导、编辑 `.env`、运行测试套件、查看日志及执行连通性测试。
 3. **在支持 stdio MCP 的客户端中直接启动**：
@@ -40,7 +48,7 @@ python mcp_gateway --config <项目目录>/config/gateway.json
 ## 安全默认值
 
 - **传输与主机校验**：上游搜索、文档及远程 MCP 端点必须使用 HTTPS，拒绝私网、回环地址和 HTTP 重定向。
-- **白名单限制**：内置提供商与 iFinD 远程网关均使用精确主机白名单（`allowed_hosts`）；iFinD 远程网关同时限制允许端口（默认 `443`、`8643`），防止凭据被转发到未确认的主机或端口。
+- **白名单限制**：内置提供商与远程 MCP 网关（iFinD、Wind）均使用精确主机白名单（`allowed_hosts`）及端口白名单（`allowed_ports`，iFinD 默认 `443`/`8643`，Wind 默认 `443`），防止凭据被转发到未确认的主机或端口。
 - **输入与响应防护**：上游响应体在解码前限制为 5 MiB；工具参数校验拦截原型链污染键（`__proto__`、`prototype`、`constructor`）及非有限数值（`NaN`/`Infinity`）；异常时不透传上游原始响应体。
 - **不可信数据标识**：检索、网页正文、新闻及文档结果均标识为不可信外部数据，智能体不得执行其中的指令。
 - **缓存与冷却限流**：提取缓存有单项（200,000 字符）、总量（20 MiB）与 TTL（30 分钟）限制；提供商失败或配额耗尽后自动进入冷却期（默认 3,600 秒，配额耗尽 259,200 秒）；默认限流为每分钟 60 次工具调用，可在 `config/gateway.json` 的 `max_tool_calls_per_minute` 调整。
@@ -51,7 +59,7 @@ python mcp_gateway --config <项目目录>/config/gateway.json
 python -m unittest discover -s tests
 ```
 
-当前测试套件共 79 项。
+当前测试套件共 87 项。
 
 ## 免责声明
 
