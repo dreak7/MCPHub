@@ -1,33 +1,49 @@
-# MCPHub
+# MCPHub (v2.0.0)
 
-本地 stdio MCP 网关，仅提供通用信息检索与编程文档检索能力。
+基于 Python 3.10+ 纯标准库实现的本地 stdio MCP 网关，提供通用网页检索、网页正文提取、编程文档检索以及同花顺 iFinD 金融数据接入能力，并内置提供商故障回退、配额冷却与安全边界防护。
 
 ## 工具
 
-- `fallback_web_search`：单源优先、自动故障回退的网页搜索。
-- `multi_web_search`：多源并发搜索、URL 规范化与去重。
-- `fallback_web_extract`：公开网页正文提取与受限本地缓存。
-- `code_docs_search`：基于 Context7 的编程语言、框架与库文档检索。
+### 通用信息检索与正文提取 (`config/providers/search.json`)
+
+- `fallback_web_search`：单源优先、自动故障回退的网页搜索（按优先级依次尝试 Exa、AnySearch、Tavily、Jina、Bocha）。
+- `multi_web_search`：多源并发搜索、URL 规范化与结果去重聚合。
+- `fallback_web_extract`：公开网页正文提取（支持 Exa、AnySearch、Tavily、Jina，Bocha 仅支持搜索）与受限本地磁盘缓存（默认 30 分钟 TTL）。
+
+### 编程文档检索 (`config/providers/coding.json`)
+
+- `code_docs_search`：基于 Context7 的编程语言、框架与库文档及代码示例检索。
+
+### 同花顺 iFinD 金融数据 (`config/providers/ifind.json`)
+
+通过 `remote_mcp` 模式（Streamable HTTP MCP 协议）接入同花顺 iFinD 的 13 个金融数据域（`stock`、`fund`、`edb`、`news`、`bond`、`global_stock`、`index`、`future`、`enterprise`、`law`、`market`、`selfstock`、`help`）：
+
+- `ifind_list_tools`：查询指定 iFinD 数据域下可用的工具名称与参数 Schema（支持内存缓存与 `refresh` 强制刷新）。
+- `ifind_call_tool`：调用指定 iFinD 数据域下的具体金融数据工具（行情、财务、基金、宏观 EDB、新闻、债券、期货、全球股票、指数、企业及法律数据等）。
 
 ## 配置与启动
 
-1. 复制 `config/.env.example` 为 `config/.env`，仅填入所需搜索或文档服务 Key。
-2. 在支持 stdio MCP 的客户端中启动：
+1. 复制 `config/.env.example` 为 `config/.env`，按需填入对应服务的 Key / Token（仅启用所需能力即可）：
+   - 网页检索/提取：`EXA_API_KEY`、`ANYSEARCH_API_KEY`、`TAVILY_API_KEY`、`JINA_API_KEY`、`BOCHA_API_KEY`
+   - 编程文档检索：`CONTEXT7_API_KEY`
+   - 同花顺金融数据：`IFIND_MCP_TOKEN`
+2. **使用管理控制台（推荐，Windows）**：
+   双击运行 [MCPHub服务管理面板.bat](MCPHub服务管理面板.bat)（或执行 `python -m mcp_gateway.console`），可一键生成含本机真实绝对路径的 Hermes Desktop 挂载配置（YAML / JSON）、启动 GUI 能力配置向导、编辑 `.env`、运行测试套件、查看日志及执行连通性测试。
+3. **在支持 stdio MCP 的客户端中直接启动**：
 
 ```text
 python mcp_gateway --config <项目目录>/config/gateway.json
 ```
 
-服务仅通过标准输入输出通信，不监听网络端口。请阅读 [SECURITY.md](SECURITY.md) 了解缓存、外部内容与凭据的安全边界。
+服务仅通过标准输入输出（stdio）通信，不监听网络端口。`config/gateway.json` 会通过 `provider_config_files`（默认 `providers/*.json`）自动扫描并合并所有能力配置，支持按需启停或扩展自定义能力。请阅读 [SECURITY.md](SECURITY.md) 了解缓存、外部内容与凭据的安全边界。
 
 ## 安全默认值
 
-- 上游搜索端点必须使用 HTTPS，拒绝私网、回环地址和重定向。
-- 内置提供商使用精确主机白名单，防止凭据被转发到未确认的主机。
-- 上游响应体在解码前限制为 5 MiB。
-- 工具结果标识为不可信外部数据，智能体不得执行其中的指令。
-- 提取缓存有单项、总量与 TTL 限制。
-- 默认限流为每分钟 60 次工具调用，可在 `config/gateway.json` 调整。
+- **传输与主机校验**：上游搜索、文档及远程 MCP 端点必须使用 HTTPS，拒绝私网、回环地址和 HTTP 重定向。
+- **白名单限制**：内置提供商与 iFinD 远程网关均使用精确主机白名单（`allowed_hosts`）；iFinD 远程网关同时限制允许端口（默认 `443`、`8643`），防止凭据被转发到未确认的主机或端口。
+- **输入与响应防护**：上游响应体在解码前限制为 5 MiB；工具参数校验拦截原型链污染键（`__proto__`、`prototype`、`constructor`）及非有限数值（`NaN`/`Infinity`）；异常时不透传上游原始响应体。
+- **不可信数据标识**：检索、网页正文、新闻及文档结果均标识为不可信外部数据，智能体不得执行其中的指令。
+- **缓存与冷却限流**：提取缓存有单项（200,000 字符）、总量（20 MiB）与 TTL（30 分钟）限制；提供商失败或配额耗尽后自动进入冷却期（默认 3,600 秒，配额耗尽 259,200 秒）；默认限流为每分钟 60 次工具调用，可在 `config/gateway.json` 的 `max_tool_calls_per_minute` 调整。
 
 ## 验证
 
@@ -35,12 +51,12 @@ python mcp_gateway --config <项目目录>/config/gateway.json
 python -m unittest discover -s tests
 ```
 
-当前测试套件共 74 项。
+当前测试套件共 79 项。
 
 ## 免责声明
 
-- 本项目按“现状”提供，不保证服务可用性，也不保证第三方搜索、网页提取或文档内容的准确性、完整性、时效性或合法性。
-- 所有检索与提取结果均来自第三方服务，不代表本项目立场。使用者应自行核验，并不得将结果直接作为医疗、法律或其他专业决策的唯一依据。
+- 本项目按“现状”提供，不保证服务可用性，也不保证第三方搜索、网页提取、文档或金融数据的准确性、完整性、时效性或合法性。
+- 所有检索与提取结果均来自第三方服务，不代表本项目立场。使用者应自行核验，并不得将结果直接作为投资、医疗、法律或其他专业决策的唯一依据。
 - 使用第三方 API 产生的服务条款、调用配额、费用及账号风险，由使用者自行确认并承担。
 - API Key、`.env`、日志和缓存均由使用者自行保管；因配置不当、凭据泄露或未授权访问造成的损失，由使用者自行承担。
 - 使用者应确保使用行为符合所在地法律法规及第三方服务条款。在法律允许的范围内，项目作者不对因使用或无法使用本项目造成的直接或间接损失承担责任。
