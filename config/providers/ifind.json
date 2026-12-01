@@ -1,0 +1,37 @@
+{
+  "capabilities": {
+    "ifind_finance": {
+      "mode": "remote_mcp",
+      "enabled": true,
+      "env_key": "IFIND_MCP_TOKEN",
+      "auth_prefix": "",
+      "user_agent": "MCPHub-lite",
+      "timeout_seconds": 60,
+      "init_timeout_seconds": 30,
+      "notify_timeout_seconds": 10,
+      "quota_cooldown_seconds": 259200,
+      "allowed_hosts": [
+        "api-mcp.51ifind.com"
+      ],
+      "allowed_ports": [
+        443,
+        8643
+      ],
+      "domains": {
+        "stock": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-stock-mcp",
+        "fund": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-fund-mcp",
+        "edb": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-edb-mcp",
+        "news": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-news-mcp",
+        "bond": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-bond-mcp",
+        "global_stock": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-global-stock-mcp",
+        "index": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-index-mcp",
+        "future": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-futures-mcp",
+        "enterprise": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/kuaicha-enterprise-mcp",
+        "law": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-law-mcp",
+        "market": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-mcp",
+        "selfstock": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-selfstock-mcp",
+        "help": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-help-mcp"
+      }
+    }
+  }
+}
