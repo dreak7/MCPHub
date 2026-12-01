@@ -9,6 +9,8 @@ import os
 import sys
 import threading
 import time
+from .ifind import build_ifind_tools
+from .wind import build_wind_tools
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -292,6 +294,12 @@ def main() -> None:
                 continue
             if cap_def.get("mode") == "remote_mcp":
                 for tool_name, (tool_schema, tool_handler) in build_ifind_tools(
+                    cap_def, cooldown_store, logger=logger
+                ).items():
+                    tools[tool_name] = ToolDefinition(schema=tool_schema, handler=tool_handler)
+                continue
+            if cap_def.get("mode") == "remote_mcp_v3":
+                for tool_name, (tool_schema, tool_handler) in build_wind_tools(
                     cap_def, cooldown_store, logger=logger
                 ).items():
                     tools[tool_name] = ToolDefinition(schema=tool_schema, handler=tool_handler)

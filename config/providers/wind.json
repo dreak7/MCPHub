@@ -1,0 +1,25 @@
+{
+  "capabilities": {
+    "wind_finance": {
+      "mode": "remote_mcp_v3",
+      "enabled": true,
+      "endpoint": "https://mcp.wind.com.cn/vserver_wind_tools/mcp/",
+      "env_key": "WIND_API_KEY",
+      "auth_prefix": "Bearer ",
+      "user_agent": "MCPHub-lite/3.0.0",
+      "protocol_version": "2025-03-26",
+      "client_version": "3.0.0",
+      "init_timeout_seconds": 30,
+      "notify_timeout_seconds": 10,
+      "timeout_seconds": 180,
+      "retry_on_call_timeout": 1,
+      "quota_cooldown_seconds": 86400,
+      "allowed_hosts": [
+        "mcp.wind.com.cn"
+      ],
+      "allowed_ports": [
+        443
+      ]
+    }
+  }
+}
