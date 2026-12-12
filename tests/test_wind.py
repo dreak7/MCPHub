@@ -239,6 +239,56 @@ class WindV3GatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(SearchError, "5 MiB"):
                 gw.search_tools({"question": "茅台"})
 
+    def test_429_persists_cooldown_and_key_rotation_unfreezes(self) -> None:
+        import io
+        import tempfile
+        from urllib.error import HTTPError
+        from mcp_gateway.search import CooldownStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "provider-state.json"
+            store = CooldownStore(state_path)
+            gw = wind.WindV3Gateway(_base_cap_def(quota_cooldown_seconds=3600), cooldown_store=store)
+            public_addr = [(2, 1, 6, "", ("1.1.1.1", 443))]
+
+            def raise_429(req, timeout=None):
+                raise HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b""))
+
+            with (
+                patch.dict(os.environ, {"WIND_API_KEY": "old-wind-key"}),
+                patch("socket.getaddrinfo", return_value=public_addr),
+                patch.object(gw._opener, "open", side_effect=raise_429),
+            ):
+                with self.assertRaisesRegex(SearchError, "429"):
+                    gw.search_tools({"question": "茅台"})
+
+            # A brand-new gateway reading the same persisted state must remain in cooldown
+            store_reloaded = CooldownStore(state_path)
+            gw_reloaded = wind.WindV3Gateway(_base_cap_def(quota_cooldown_seconds=3600), cooldown_store=store_reloaded)
+            with patch.dict(os.environ, {"WIND_API_KEY": "old-wind-key"}):
+                with self.assertRaisesRegex(SearchError, "quota cooldown"):
+                    gw_reloaded.search_tools({"question": "茅台"})
+
+            # Rotating WIND_API_KEY automatically unfreezes via CooldownStore
+            ok_resp = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode("utf-8")
+            with (
+                patch.dict(os.environ, {"WIND_API_KEY": "new-wind-key"}),
+                patch("socket.getaddrinfo", return_value=public_addr),
+                patch.object(gw_reloaded._opener, "open") as mock_open,
+            ):
+                def fake_open(req, timeout=None):
+                    payload = json.loads(req.data.decode("utf-8"))
+                    method = payload["method"]
+                    if method == "initialize":
+                        return _FakeResponse(json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {}}).encode("utf-8"))
+                    if method == "notifications/initialized":
+                        return _FakeResponse(b"")
+                    return _FakeResponse(json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {"content": []}}).encode("utf-8"))
+
+                mock_open.side_effect = fake_open
+                res = gw_reloaded.search_tools({"question": "茅台"})
+                self.assertEqual(res["upstream_tool"], "market_search_tools")
+
 
 if __name__ == "__main__":
     unittest.main()

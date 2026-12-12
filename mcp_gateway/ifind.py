@@ -8,12 +8,13 @@ import logging
 import math
 import os
 import socket
+import ssl
 import threading
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from .search import CooldownStore, SearchError
 
@@ -31,7 +32,15 @@ class _NoRedirectHandler(HTTPRedirectHandler):
         )
 
 
-_SECURE_OPENER = build_opener(_NoRedirectHandler)
+def _build_secure_opener():
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ssl_ctx.check_hostname = True
+    ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+    return build_opener(_NoRedirectHandler, HTTPSHandler(context=ssl_ctx))
+
+
+_SECURE_OPENER = _build_secure_opener()
 _MAX_PROVIDER_RESPONSE_BYTES = 5 * 1024 * 1024
 _BLOCKED_PARAM_KEYS = frozenset({"__proto__", "prototype", "constructor"})
 _PLACEHOLDER_TOKENS = frozenset({"", "your ifind-mcp key", "your_ifind_mcp_token"})
@@ -381,7 +390,11 @@ class IFindGateway:
 
         data = self._rpc_with_session_retry(domain, token, "tools/list", {})
         if isinstance(data, dict) and "error" in data:
-            raise SearchError(f"iFinD tools/list error: {data['error']}", retryable=False)
+            err_obj = data["error"]
+            err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+            self.logger.warning("iFinD tools/list returned JSON-RPC error (code=%s)", err_code)
+            suffix = f" (code {err_code})" if isinstance(err_code, int) else ""
+            raise SearchError(f"iFinD tools/list failed{suffix}", retryable=False)
 
         tools = data.get("result", {}).get("tools") if isinstance(data, dict) else None
         if not isinstance(tools, list):
@@ -432,7 +445,11 @@ class IFindGateway:
             {"name": tool_name, "arguments": tool_args},
         )
         if isinstance(data, dict) and "error" in data:
-            raise SearchError(f"iFinD tool '{tool_name}' error: {data['error']}", retryable=False)
+            err_obj = data["error"]
+            err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+            self.logger.warning("iFinD tool '%s' returned JSON-RPC error (code=%s)", tool_name, err_code)
+            suffix = f" (code {err_code})" if isinstance(err_code, int) else ""
+            raise SearchError(f"iFinD tool '{tool_name}' failed{suffix}", retryable=False)
 
         result = data.get("result", data) if isinstance(data, dict) else data
         return {

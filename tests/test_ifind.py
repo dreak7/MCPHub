@@ -224,6 +224,29 @@ class TestIFindGateway(unittest.TestCase):
         self.assertFalse(call_resp["result"]["isError"])
         self.assertIn("security_notice", call_resp["result"]["structuredContent"])
 
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_upstream_jsonrpc_error_body_is_sanitized(self, mock_open, _mock_dns) -> None:
+        secret_msg = "INTERNAL_DEBUG_TOKEN_LEAK_999"
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}', headers={"Mcp-Session-Id": "s1"})
+            if method == "notifications/initialized":
+                return _FakeResponse(b"")
+            return _FakeResponse(
+                json.dumps({"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32000, "message": secret_msg}}).encode()
+            )
+
+        mock_open.side_effect = fake_open
+        gw = IFindGateway(_sample_config(), self.cooldowns)
+        with self.assertRaises(SearchError) as ctx:
+            gw.list_tools({"domain": "stock"})
+        self.assertIn("-32000", str(ctx.exception))
+        self.assertNotIn(secret_msg, str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

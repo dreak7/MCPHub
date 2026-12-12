@@ -6,9 +6,9 @@
 
 ### 通用信息检索与正文提取 (`config/providers/search.json`)
 
-- `fallback_web_search`：单源优先、自动故障回退的网页搜索（按优先级依次尝试 Exa、AnySearch、Tavily、Jina、Bocha）。
+- `fallback_web_search`：单源优先、自动故障回退的网页搜索（按优先级依次尝试 Exa、AnySearch、Tavily）。
 - `multi_web_search`：多源并发搜索、URL 规范化与结果去重聚合。
-- `fallback_web_extract`：公开网页正文提取（支持 Exa、AnySearch、Tavily、Jina，Bocha 仅支持搜索）与受限本地磁盘缓存（默认 30 分钟 TTL）。
+- `fallback_web_extract`：公开网页正文提取（支持 Exa、AnySearch、Tavily）与受限本地磁盘缓存（默认 30 分钟 TTL）。
 
 ### 编程文档检索 (`config/providers/coding.json`)
 
@@ -31,7 +31,7 @@
 ## 配置与启动
 
 1. 复制 `config/.env.example` 为 `config/.env`，按需填入对应服务的 Key / Token（仅启用所需能力即可）：
-   - 网页检索/提取：`EXA_API_KEY`、`ANYSEARCH_API_KEY`、`TAVILY_API_KEY`、`JINA_API_KEY`、`BOCHA_API_KEY`
+   - 网页检索/提取：`EXA_API_KEY`、`ANYSEARCH_API_KEY`、`TAVILY_API_KEY`
    - 编程文档检索：`CONTEXT7_API_KEY`
    - 同花顺金融数据：`IFIND_MCP_TOKEN`
    - 万得 Wind 金融数据：`WIND_API_KEY`
@@ -59,7 +59,19 @@ python mcp_gateway --config <项目目录>/config/gateway.json
 python -m unittest discover -s tests
 ```
 
-当前测试套件共 87 项。
+当前测试套件共 88 项。
+
+可选运行诊断探活脚本检查 Hermes Desktop 挂载状态（优先自动探测 `MCPHub-lite`，向后兼容 `MCPHub`）：
+
+```bash
+bash scripts/probe_mcphub.sh [<profile>] [<server_name>]
+```
+
+## 最近更新
+
+- **精简检索链路**：移除 Bocha 与 Jina 网页搜索/提取适配器及相应密钥配置，聚焦 `Exa` → `AnySearch` → `Tavily` 三路高可用检索梯度。
+- **兼容 `MCPHub-lite` 探活**：更新 `scripts/probe_mcphub.sh` 与 `mcphub-probe/SKILL.md`，支持自动识别 `MCPHub-lite` / `MCPHub` 节点、可选指定服务名及常见 Hermes 配置目录探测。
+- **冷却闭环与安全加固**：打通 Wind 与 `CooldownStore` 持久化冷却及换 Key 自动解冻；强化 iFinD TLSv1.2+ 与 JSON-RPC 错误脱敏、网关外层异常脱敏、并发锁及 `cache_dir` 越界校验；过滤 GUI 向导对 `remote_mcp` 远程分类的误编辑。
 
 ## 免责声明
 

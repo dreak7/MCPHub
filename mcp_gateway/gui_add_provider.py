@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -41,8 +42,6 @@ ENV_EXAMPLE_PATH = CONFIG_DIR / ".env.example"
 DEFAULT_ENDPOINTS = {
     "tavily-search": "https://api.tavily.com/search",
     "exa": "https://api.exa.ai/search",
-    "jina": "https://s.jina.ai",
-    "bocha-search": "https://api.bocha.cn/v1/web-search",
     "anysearch": "https://api.anysearch.com/v1/search",
     "context7": "https://context7.com/api/v3/search",
 }
@@ -52,7 +51,8 @@ DEFAULT_ENDPOINTS = {
 # 【功能块：扫描并提取所有已存在的能力分类与对应的配置文件】
 # - 输入：PROVIDERS_DIR (Path): 存放提供商 JSON 配置文件的目录路径
 # - 功能：遍历扫描目录下所有 .json 文件，解析其中的 capabilities 节点，
-#         建立能力名称与配置文件的映射关系
+#         过滤 remote_mcp / remote_mcp_v3 等远程单源适配器分类，
+#         建立可编辑能力名称与配置文件的映射关系
 # - 输出：dict[str, tuple[Path, dict]]: {能力名: (文件路径, 能力详情字典)}
 # =========================================================================
 def scan_existing_capabilities() -> dict[str, tuple[Path, dict]]:
@@ -66,8 +66,12 @@ def scan_existing_capabilities() -> dict[str, tuple[Path, dict]]:
             caps = content.get("capabilities", {})
             if isinstance(caps, dict):
                 for cap_name, cap_def in caps.items():
-                    if isinstance(cap_def, dict):
-                        capabilities[cap_name] = (json_file, cap_def)
+                    if not isinstance(cap_def, dict):
+                        continue
+                    # 远程 MCP 适配器（如 iFinD / Wind）不采用 providers 数组结构，禁止误入搜索引擎向导
+                    if str(cap_def.get("mode", "")).startswith("remote_mcp"):
+                        continue
+                    capabilities[cap_name] = (json_file, cap_def)
         except Exception:
             continue
     return capabilities
@@ -234,7 +238,7 @@ class ConfigGuiApp:
         adapter_cb = ttk.Combobox(
             prov_group,
             textvariable=self.prov_type_var,
-            values=["tavily-search", "exa", "jina", "bocha-search", "anysearch", "context7"],
+            values=["tavily-search", "exa", "anysearch", "context7"],
             state="readonly"
         )
         adapter_cb.grid(row=1, column=1, sticky="ew", pady=4)
@@ -383,6 +387,9 @@ class ConfigGuiApp:
                 messagebox.showerror("错误", "请选择有效的已有能力分类！若尚无分类，请选择『创建全新自定义能力分类』。")
                 return
             target_file, cap_def = self.capabilities_map[cap_name]
+            if str(cap_def.get("mode", "")).startswith("remote_mcp"):
+                messagebox.showerror("不支持的分类", f"能力 [{cap_name}] 属于远程 MCP 专属适配器模式，请直接编辑对应配置文件。")
+                return
         else:
             cap_name = self.new_cat_id_var.get().strip().lower()
             if not cap_name or not re.match(r"^[a-zA-Z0-9_]+$", cap_name):
@@ -425,7 +432,12 @@ class ConfigGuiApp:
             if cap_name not in full_doc["capabilities"]:
                 full_doc["capabilities"][cap_name] = cap_def
 
-            providers_list = full_doc["capabilities"][cap_name].setdefault("providers", [])
+            target_cap = full_doc["capabilities"][cap_name]
+            if isinstance(target_cap, dict) and str(target_cap.get("mode", "")).startswith("remote_mcp"):
+                messagebox.showerror("不支持的分类", f"能力 [{cap_name}] 属于远程 MCP 专属适配器模式，禁止通过此向导覆盖。")
+                return
+
+            providers_list = target_cap.setdefault("providers", [])
             # 检查引擎 ID 是否已存在
             existing_idx = next((i for i, p in enumerate(providers_list) if isinstance(p, dict) and p.get("id") == prov_id), None)
             if existing_idx is not None:
@@ -438,8 +450,15 @@ class ConfigGuiApp:
             # 按 priority 升序重新排序，保持文件规范整洁
             providers_list.sort(key=lambda item: item.get("priority", 1000))
 
-            # 写入更新后的 JSON 文件
-            target_file.write_text(json.dumps(full_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            # 原子写入更新后的 JSON 文件
+            serialized = json.dumps(full_doc, indent=2, ensure_ascii=False) + "\n"
+            tmp_file = target_file.parent / f"{target_file.stem}_{os.getpid()}_{time.time_ns()}.tmp.json"
+            tmp_file.write_text(serialized, encoding="utf-8")
+            try:
+                tmp_file.replace(target_file)
+            except PermissionError:
+                target_file.write_text(serialized, encoding="utf-8")
+                tmp_file.unlink(missing_ok=True)
 
             # 同步保存 API Key 到 .env 文件
             if api_key_val:

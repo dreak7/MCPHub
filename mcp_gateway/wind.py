@@ -206,13 +206,23 @@ class WindV3Gateway:
             if not ip_obj.is_global:
                 raise SearchError("Wind endpoint resolved to a non-public IP address (SSRF blocked)", retryable=False)
 
-    def _check_cooldown(self) -> None:
-        now = time.time()
-        with self._cooldown_lock:
-            if self._cooldown_until > now:
-                remaining = int(self._cooldown_until - now)
-                raise SearchError(f"Wind provider is in quota cooldown ({remaining}s remaining)", retryable=True)
+    def _check_cooldown(self, api_key: str = "") -> None:
         if self.cooldown_store is not None:
+            is_avail = getattr(self.cooldown_store, "is_available", None)
+            if callable(is_avail):
+                if not is_avail(self._provider_key, current_key=api_key):
+                    until = 0.0
+                    get_until = getattr(self.cooldown_store, "get_until", None)
+                    if callable(get_until):
+                        try:
+                            until = float(get_until(self._provider_key))
+                        except Exception:
+                            until = 0.0
+                    remaining = max(0, int(until - time.time())) if until else 0
+                    raise SearchError(f"Wind provider is in quota cooldown ({remaining}s remaining)", retryable=True)
+                with self._cooldown_lock:
+                    self._cooldown_until = 0.0
+                return
             for attr in ("is_cooling_down", "is_in_cooldown", "in_cooldown"):
                 fn = getattr(self.cooldown_store, attr, None)
                 if callable(fn):
@@ -223,14 +233,33 @@ class WindV3Gateway:
                         raise
                     except Exception:
                         pass
-                    break
+                    return
+        now = time.time()
+        with self._cooldown_lock:
+            if self._cooldown_until > now:
+                remaining = int(self._cooldown_until - now)
+                raise SearchError(f"Wind provider is in quota cooldown ({remaining}s remaining)", retryable=True)
 
-    def _trigger_cooldown(self, reason: str) -> None:
+    def _trigger_cooldown(self, reason: str, api_key: str = "") -> None:
         if self.quota_cooldown_seconds <= 0:
             return
         with self._cooldown_lock:
             self._cooldown_until = time.time() + self.quota_cooldown_seconds
         if self.cooldown_store is not None:
+            setter = getattr(self.cooldown_store, "set", None)
+            if callable(setter):
+                try:
+                    setter(
+                        self._provider_key,
+                        self.quota_cooldown_seconds,
+                        reason_type="quota",
+                        api_key=api_key,
+                    )
+                    return
+                except TypeError:
+                    pass
+                except Exception:
+                    return
             for attr in ("set_cooldown", "mark_cooldown", "record_cooldown"):
                 fn = getattr(self.cooldown_store, attr, None)
                 if callable(fn):
@@ -252,6 +281,7 @@ class WindV3Gateway:
         timeout: float,
         *,
         expect_response: bool = True,
+        api_key: str = "",
     ) -> tuple[dict[str, Any] | None, dict[str, str]]:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         req = Request(self.endpoint, data=body, headers=headers, method="POST")
@@ -269,7 +299,7 @@ class WindV3Gateway:
         except HTTPError as exc:
             status = getattr(exc, "code", 0)
             if status in (402, 429):
-                self._trigger_cooldown(f"http_{status}")
+                self._trigger_cooldown(f"http_{status}", api_key=api_key)
                 raise SearchError(f"Wind upstream quota/rate limit reached (HTTP {status})", retryable=True) from exc
             if status in (401, 403):
                 raise SearchError(f"Wind authentication or authorization failed (HTTP {status})", retryable=False) from exc
@@ -291,8 +321,8 @@ class WindV3Gateway:
 
     def _execute_v3_tool_call(self, upstream_tool: str, upstream_args: dict[str, Any]) -> dict[str, Any]:
         """Run Wind v3 ephemeral session: initialize -> notifications/initialized -> tools/call."""
-        self._check_cooldown()
         api_key = self._load_api_key()
+        self._check_cooldown(api_key=api_key)
         self._validate_endpoint_network(self.endpoint)
 
         # Step 1: initialize
@@ -313,6 +343,7 @@ class WindV3Gateway:
                 self._base_headers(api_key, include_user_agent=True),
                 timeout=self.init_timeout,
                 expect_response=True,
+                api_key=api_key,
             )
         except TimeoutError as exc:
             raise SearchError("Wind initialize handshake timed out", retryable=True) from exc
@@ -341,6 +372,7 @@ class WindV3Gateway:
                 dict(session_headers),
                 timeout=self.notify_timeout,
                 expect_response=False,
+                api_key=api_key,
             )
         except TimeoutError as exc:
             raise SearchError("Wind initialized notification timed out", retryable=True) from exc
@@ -367,6 +399,7 @@ class WindV3Gateway:
                     dict(session_headers),
                     timeout=self.call_timeout,
                     expect_response=True,
+                    api_key=api_key,
                 )
                 last_timeout = None
                 break
@@ -386,7 +419,7 @@ class WindV3Gateway:
             err_obj = call_resp.get("error")
             err_msg = str(err_obj.get("message", "")) if isinstance(err_obj, dict) else ""
             if any(h in err_msg.lower() for h in _QUOTA_HINTS):
-                self._trigger_cooldown("rpc_quota_error")
+                self._trigger_cooldown("rpc_quota_error", api_key=api_key)
                 raise SearchError("Wind upstream quota exceeded", retryable=True)
             raise SearchError("Wind upstream JSON-RPC error", retryable=False)
 
@@ -396,7 +429,7 @@ class WindV3Gateway:
         if result.get("isError") is True:
             raw_text = json.dumps(result.get("content", ""), ensure_ascii=False).lower()
             if any(h in raw_text for h in _QUOTA_HINTS):
-                self._trigger_cooldown("tool_quota_error")
+                self._trigger_cooldown("tool_quota_error", api_key=api_key)
                 raise SearchError("Wind upstream quota exceeded", retryable=True)
             raise SearchError("Wind upstream tool reported an error", retryable=False)
 

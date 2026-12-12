@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,6 +59,7 @@ _MAX_PROVIDER_RESPONSE_BYTES = 5 * 1024 * 1024
 class CooldownStore:
     def __init__(self, path: Path):
         self.path = path
+        self._lock = threading.RLock()
         self._state: dict[str, dict[str, Any]] = self._load()
 
     def _load(self) -> dict[str, dict[str, Any]]:
@@ -86,38 +88,40 @@ class CooldownStore:
             return {}
 
     def is_available(self, provider_id: str, current_key: str = "") -> bool:
-        record = self._state.get(provider_id)
-        if not record:
-            return True
-
-        until = record.get("until", 0)
-        # 1. 自然时间到期：自适应恢复
-        if until <= time.time():
-            return True
-
-        # 2. 密钥自适应：检测到用户在配置中更换了 API Key，历史冷却失效
-        if current_key and record.get("key_hash"):
-            current_hash = hashlib.sha256(current_key.encode("utf-8")).hexdigest()[:16]
-            if current_hash != record["key_hash"]:
-                self.clear(provider_id)
+        with self._lock:
+            record = self._state.get(provider_id)
+            if not record:
                 return True
 
-        # 3. 月初自适应：跨入新的自然月，自动复活配额耗尽的服务（月度免费额度已刷新）
-        if record.get("reason_type") == "quota" and record.get("month"):
-            current_month = time.strftime("%Y-%m", time.localtime())
-            if current_month != record["month"]:
-                self.clear(provider_id)
+            until = record.get("until", 0)
+            # 1. 自然时间到期：自适应恢复
+            if until <= time.time():
                 return True
 
-        return False
+            # 2. 密钥自适应：检测到用户在配置中更换了 API Key，历史冷却失效
+            if current_key and record.get("key_hash"):
+                current_hash = hashlib.sha256(current_key.encode("utf-8")).hexdigest()[:16]
+                if current_hash != record["key_hash"]:
+                    self.clear(provider_id)
+                    return True
+
+            # 3. 月初自适应：跨入新的自然月，自动复活配额耗尽的服务（月度免费额度已刷新）
+            if record.get("reason_type") == "quota" and record.get("month"):
+                current_month = time.strftime("%Y-%m", time.localtime())
+                if current_month != record["month"]:
+                    self.clear(provider_id)
+                    return True
+
+            return False
 
     def get_until(self, provider_id: str) -> float:
-        record = self._state.get(provider_id)
-        if isinstance(record, dict):
-            return float(record.get("until", 0))
-        if isinstance(record, (int, float)):
-            return float(record)
-        return 0.0
+        with self._lock:
+            record = self._state.get(provider_id)
+            if isinstance(record, dict):
+                return float(record.get("until", 0))
+            if isinstance(record, (int, float)):
+                return float(record)
+            return 0.0
 
     def set(
         self,
@@ -126,40 +130,43 @@ class CooldownStore:
         reason_type: str = "rate_limit",
         api_key: str = ""
     ) -> None:
-        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16] if api_key else ""
-        current_month = time.strftime("%Y-%m", time.localtime())
-        self._state[provider_id] = {
-            "until": time.time() + seconds,
-            "reason_type": reason_type,
-            "month": current_month,
-            "key_hash": key_hash
-        }
-        self._save()
+        with self._lock:
+            key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16] if api_key else ""
+            current_month = time.strftime("%Y-%m", time.localtime())
+            self._state[provider_id] = {
+                "until": time.time() + seconds,
+                "reason_type": reason_type,
+                "month": current_month,
+                "key_hash": key_hash
+            }
+            self._save()
 
     def clear(self, provider_id: str) -> None:
-        self._state.pop(provider_id, None)
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            disk_state = self._load()
-            disk_state.pop(provider_id, None)
-            self._state = disk_state
-            unique_tmp = self.path.parent / f"{self.path.stem}_{os.getpid()}_{time.time_ns()}.tmp"
-            unique_tmp.write_text(json.dumps(self._state, indent=2, ensure_ascii=False), encoding="utf-8")
-            unique_tmp.replace(self.path)
-        except OSError:
-            pass
+        with self._lock:
+            self._state.pop(provider_id, None)
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                disk_state = self._load()
+                disk_state.pop(provider_id, None)
+                self._state = disk_state
+                unique_tmp = self.path.parent / f"{self.path.stem}_{os.getpid()}_{time.time_ns()}.tmp"
+                unique_tmp.write_text(json.dumps(self._state, indent=2, ensure_ascii=False), encoding="utf-8")
+                unique_tmp.replace(self.path)
+            except OSError:
+                pass
 
     def _save(self) -> None:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            disk_state = self._load()
-            merged = {**disk_state, **self._state}
-            self._state = merged
-            unique_tmp = self.path.parent / f"{self.path.stem}_{os.getpid()}_{time.time_ns()}.tmp"
-            unique_tmp.write_text(json.dumps(self._state, indent=2, ensure_ascii=False), encoding="utf-8")
-            unique_tmp.replace(self.path)
-        except OSError:
-            pass
+        with self._lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                disk_state = self._load()
+                merged = {**disk_state, **self._state}
+                self._state = merged
+                unique_tmp = self.path.parent / f"{self.path.stem}_{os.getpid()}_{time.time_ns()}.tmp"
+                unique_tmp.write_text(json.dumps(self._state, indent=2, ensure_ascii=False), encoding="utf-8")
+                unique_tmp.replace(self.path)
+            except OSError:
+                pass
 
 
 class SearchGateway:
@@ -197,8 +204,8 @@ class SearchGateway:
             key_name = provider.get("api_key_env")
             api_key = os.getenv(key_name, "") if isinstance(key_name, str) else ""
             engine_type = provider.get("type") or provider_id
-            # AnySearch, Jina AI, and Context7 explicitly support an anonymous quota; all others require a key.
-            if not api_key and engine_type not in ("anysearch", "jina", "context7"):
+            # AnySearch and Context7 explicitly support an anonymous quota; all others require a key.
+            if not api_key and engine_type not in ("anysearch", "context7"):
                 failures.append(ProviderFailure(provider_id, "API key is not configured"))
                 continue
             if not self.cooldowns.is_available(self._cooldown_id(provider_id), current_key=api_key):
@@ -241,7 +248,7 @@ class SearchGateway:
     #         - include_domains (list[str], 可选): 包含的域名白名单
     #         - exclude_domains (list[str], 可选): 排除的域名黑名单
     # - 功能：并发（ThreadPoolExecutor）同时调用所有已启用且处于就绪状态的搜索引擎
-    #         （Exa, AnySearch, Tavily, Jina, Bocha 等）；各引擎独立容错，部分失败不影响
+    #         （Exa, AnySearch, Tavily 等）；各引擎独立容错，部分失败不影响
     #         全局；对搜集到的多路结果进行 URL 规范化清洗、智能去重、多源印证合并（打标
     #         sources 列表并优先置顶多源认可的权威网页），最后截取 top N 结果返回。
     # - 输出：dict 结构化结果：
@@ -279,7 +286,7 @@ class SearchGateway:
             key_name = provider.get("api_key_env")
             api_key = os.getenv(key_name, "") if isinstance(key_name, str) else ""
             engine_type = provider.get("type") or provider_id
-            if not api_key and engine_type not in ("anysearch", "jina", "context7"):
+            if not api_key and engine_type not in ("anysearch", "context7"):
                 failures.append(ProviderFailure(provider_id, "API key is not configured"))
                 continue
             if not self.cooldowns.is_available(self._cooldown_id(provider_id), current_key=api_key):
@@ -345,7 +352,7 @@ class SearchGateway:
             extra = f" {auth_warning}" if auth_warning else ""
             raise SearchError(f"No search provider succeeded ({detail}).{extra}", retryable=False)
 
-        # 按引擎优先级对并发搜集到的结果集进行稳定排序（保持 Exa -> AnySearch -> Tavily -> Jina -> Bocha 优先级顺序）
+        # 按引擎优先级对并发搜集到的结果集进行稳定排序（保持 Exa -> AnySearch -> Tavily 优先级顺序）
         provider_priority = {p.get("id"): p.get("priority", 1000) for p, _ in ready_providers}
         provider_results.sort(key=lambda item: provider_priority.get(item[0], 1000))
 
@@ -610,48 +617,11 @@ class SearchGateway:
             return self._tavily(endpoint, api_key, query, max_results, arguments, timeout)
         if engine_type == "exa":
             return self._exa(endpoint, api_key, query, max_results, arguments, timeout)
-        if engine_type == "jina":
-            return self._jina(endpoint, api_key, query, max_results, arguments, timeout)
         if engine_type == "anysearch":
             return self._anysearch(endpoint, api_key, query, max_results, provider, timeout)
-        if engine_type in ("bocha-search", "bocha"):
-            return self._bocha(endpoint, api_key, query, max_results, arguments, timeout)
         if engine_type == "context7":
             return self._context7(endpoint, api_key, query, max_results, arguments, timeout)
         raise SearchError(f"Unsupported provider type or id: {engine_type} (id: {provider_id})", retryable=False)
-
-    # =========================================================================
-    # 【功能块：Jina AI 网页搜索适配器】
-    # - 输入：endpoint (str): Jina 搜索接口地址（例如 https://s.jina.ai）
-    #         key (str): Jina API Key（用于 Bearer Token 鉴权）
-    #         query (str): 用户检索关键词
-    #         limit (int): 返回的最大结果条数
-    #         args (dict): 扩展参数字典
-    #         timeout (float | int): 网络超时时间（秒）
-    # - 功能：向 Jina 搜索服务发送结构化 HTTP 请求，接收并解析其返回的 JSON 列表，
-    #         标准化输出为网关统一格式（title, url, snippet, published_date）
-    # - 输出：list[dict[str, Any]]: 标准化搜索结果列表
-    # =========================================================================
-    def _jina(self, endpoint: str, key: str, query: str, limit: int, args: dict[str, Any], timeout: Any) -> list[dict[str, Any]]:
-        payload: dict[str, Any] = {"q": query}
-        headers = {"Accept": "application/json"}
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-        data = self._post(endpoint, headers, payload, timeout)
-        items = data.get("data", [])
-        if isinstance(items, dict):
-            items = [items]
-        elif not isinstance(items, list):
-            items = []
-        results: list[dict[str, Any]] = []
-        for item in items[:limit]:
-            if isinstance(item, dict):
-                title = item.get("title") or ""
-                url = item.get("url") or ""
-                snippet = item.get("description") or item.get("content") or ""
-                published = item.get("publishedTime") or item.get("date") or ""
-                results.append(self._result(title, url, snippet, published))
-        return results
 
     def _tavily(self, endpoint: str, key: str, query: str, limit: int, args: dict[str, Any], timeout: Any) -> list[dict[str, Any]]:
         payload = {"query": query, "max_results": limit, "search_depth": args.get("search_depth", "basic"), "include_answer": False}
@@ -688,23 +658,6 @@ class SearchGateway:
         if not isinstance(items, list):
             raise SearchError("AnySearch returned an unrecognized response", retryable=True)
         return [self._result(item.get("title") or item.get("name"), item.get("url") or item.get("link"), item.get("snippet") or item.get("content") or item.get("description"), item.get("published_date") or item.get("publishedAt")) for item in items if isinstance(item, dict)]
-
-    def _bocha(self, endpoint: str, key: str, query: str, limit: int, args: dict[str, Any], timeout: Any) -> list[dict[str, Any]]:
-        payload: dict[str, Any] = {"query": query, "count": limit, "summary": True, "freshness": self._bocha_freshness(args.get("time_range"))}
-        if args.get("include_domains"):
-            payload["include"] = "|".join(args["include_domains"])
-        if args.get("exclude_domains"):
-            payload["exclude"] = "|".join(args["exclude_domains"])
-        data = self._post(endpoint, {"Authorization": f"Bearer {key}"}, payload, timeout)
-        if data.get("code") not in (None, 200):
-            code = data.get("code", "unknown")
-            raw_msg = str(data.get("msg") or data.get("message") or "")
-            self.logger.warning("Bocha business error: code=%s", code)
-            is_quota = self._is_quota_message(raw_msg)
-            msg = f"Bocha business error (code {code}): quota exhausted" if is_quota else f"Bocha business error (code {code})"
-            raise SearchError(msg, retryable=is_quota)
-        items = data.get("data", {}).get("webPages", {}).get("value", [])
-        return [self._result(item.get("name"), item.get("url"), item.get("summary") or item.get("snippet"), item.get("datePublished")) for item in items]
 
     # =========================================================================
     # 【功能块：Context7 编程文档与代码切片检索适配器】
@@ -789,10 +742,6 @@ class SearchGateway:
                 payload[key] = args[key]
 
     @staticmethod
-    def _bocha_freshness(value: Any) -> str:
-        return {"day": "oneDay", "week": "oneWeek", "month": "oneMonth", "year": "oneYear"}.get(value, "noLimit")
-
-    @staticmethod
     def _result(title: Any, url: Any, snippet: Any, published: Any) -> dict[str, Any]:
         return {"title": str(title or ""), "url": str(url or ""), "snippet": SearchGateway._text(snippet), "published_date": str(published or "")}
 
@@ -822,7 +771,7 @@ class SearchGateway:
             message = f"HTTP {exc.code}: quota exhausted" if (exc.code in (402, 432) or (exc.code == 403 and retryable) or self._is_quota_message(body)) else f"HTTP {exc.code}"
             raise SearchError(message, retryable=retryable, status=exc.code) from exc
         except (URLError, socket.timeout, TimeoutError) as exc:
-            raise SearchError(f"Network error: {exc}", retryable=True) from exc
+            raise SearchError(f"Network error: {type(exc).__name__}", retryable=True) from exc
         try:
             data = json.loads(body)
         except json.JSONDecodeError as exc:
@@ -862,7 +811,7 @@ class SearchGateway:
             message = f"HTTP {exc.code}: quota exhausted" if (exc.code in (402, 432) or (exc.code == 403 and retryable) or self._is_quota_message(body)) else f"HTTP {exc.code}"
             raise SearchError(message, retryable=retryable, status=exc.code) from exc
         except (URLError, socket.timeout, TimeoutError) as exc:
-            raise SearchError(f"Network error: {exc}", retryable=True) from exc
+            raise SearchError(f"Network error: {type(exc).__name__}", retryable=True) from exc
         try:
             data = json.loads(body)
         except json.JSONDecodeError as exc:
@@ -905,7 +854,15 @@ class ExtractGateway(SearchGateway):
         if cache_dir is not None:
             self.cache_dir = Path(cache_dir)
         elif cfg_cache_dir:
-            self.cache_dir = Path(cfg_cache_dir)
+            if not isinstance(cfg_cache_dir, str) or Path(cfg_cache_dir).is_absolute():
+                raise SearchError("Invalid extract cache_dir configuration", retryable=False)
+            base_dir = state_path.parent.resolve()
+            resolved_cache_dir = (base_dir / cfg_cache_dir).resolve()
+            try:
+                resolved_cache_dir.relative_to(base_dir)
+            except ValueError as exc:
+                raise SearchError("Extract cache_dir escapes state directory", retryable=False) from exc
+            self.cache_dir = resolved_cache_dir
         else:
             self.cache_dir = state_path.parent / "extract_cache"
         self.cache_ttl = int(definition.get("cache_ttl_seconds", cache_ttl_seconds))
@@ -1144,7 +1101,7 @@ class ExtractGateway(SearchGateway):
             key_name = provider.get("api_key_env")
             api_key = os.getenv(key_name, "") if isinstance(key_name, str) else ""
             engine_type = provider.get("type") or provider_id
-            if not api_key and engine_type not in ("anysearch", "jina"):
+            if not api_key and engine_type != "anysearch":
                 failures.append(ProviderFailure(provider_id, "API key is not configured"))
                 continue
             if not self.cooldowns.is_available(self._cooldown_id(provider_id), current_key=api_key):
@@ -1231,11 +1188,10 @@ class ExtractGateway(SearchGateway):
             data = self._post(endpoint, {"x-api-key": api_key}, {"ids": urls, "text": {"maxCharacters": max(max_characters, 100000)}}, timeout)
             items = data.get("results", [])
             return [self._extract_result(item.get("url"), item.get("title"), item.get("text") or item.get("content"), max_characters) for item in items if isinstance(item, dict)]
-        if engine_type == "jina":
-            return self._jina_extract(endpoint, api_key, urls, max_characters, timeout)
         if engine_type == "anysearch":
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
             results: list[dict[str, Any]] = []
+            last_business_error: SearchError | None = None
             for url in urls:
                 try:
                     data = self._post(endpoint, headers, {"url": url}, timeout)
@@ -1245,43 +1201,26 @@ class ExtractGateway(SearchGateway):
                     raise
                 if isinstance(data.get("code"), int) and data["code"] != 0:
                     code = data["code"]
+                    raw_msg = str(data.get("message") or "")
                     self.logger.warning("AnySearch extract business error: code=%s", code)
+                    is_quota = self._is_quota_message(raw_msg)
+                    msg = (
+                        f"AnySearch business error (code {code}): quota exhausted"
+                        if is_quota
+                        else f"AnySearch business error (code {code})"
+                    )
+                    err = SearchError(msg, retryable=is_quota)
+                    if is_quota:
+                        raise err
+                    last_business_error = err
                     continue
                 item = data.get("data", data)
                 if isinstance(item, dict):
                     results.append(self._extract_result(item.get("url", url), item.get("title"), item.get("content"), max_characters))
+            if not results and last_business_error is not None:
+                raise last_business_error
             return results
         raise SearchError(f"Unsupported extract provider type or id: {engine_type} (id: {provider_id})", retryable=False)
-
-    # =========================================================================
-    # 【功能块：Jina AI Reader 网页正文提取适配器】
-    # - 输入：endpoint (str): Jina Reader 接口地址（例如 https://r.jina.ai）
-    #         key (str): Jina API Key（用于 Bearer Token 鉴权）
-    #         urls (list[str]): 待提取的公开网页 URL 列表
-    #         max_characters (int): 单页面最大字符提取限制
-    #         timeout (float | int): 网络超时时间（秒）
-    # - 功能：逐个向 Jina Reader 发送 HTTP POST 请求，提取目标网页清洗后的 Markdown 正文，
-    #         截断超长字符并封装为统一的 extract 结果结构
-    # - 输出：list[dict[str, Any]]: 格式化后的网页正文提取条目列表
-    # =========================================================================
-    def _jina_extract(self, endpoint: str, key: str, urls: list[str], max_characters: int, timeout: Any) -> list[dict[str, Any]]:
-        headers = {"Accept": "application/json"}
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-        results: list[dict[str, Any]] = []
-        for url in urls:
-            try:
-                data = self._post(endpoint, headers, {"url": url}, timeout)
-            except SearchError as exc:
-                if exc.status == 422:
-                    continue
-                raise
-            item = data.get("data", data)
-            if isinstance(item, dict):
-                title = item.get("title") or ""
-                content = item.get("content") or ""
-                results.append(self._extract_result(item.get("url", url), title, content, max_characters))
-        return results
 
     @staticmethod
     def _extract_result(url: Any, title: Any, content: Any, maximum: int) -> dict[str, Any]:
@@ -1301,9 +1240,19 @@ class ExtractGateway(SearchGateway):
             raise SearchError("URL is not a permitted public HTTP(S) URL", retryable=False)
         if parsed.port not in (None, 80, 443):
             raise SearchError("URL uses a non-standard port", retryable=False)
+        hostname = parsed.hostname.lower()
+        if hostname in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"):
+            raise SearchError(f"URL hostname resolves to a non-public address: {hostname}", retryable=False)
         try:
-            addresses = {record[4][0] for record in socket.getaddrinfo(parsed.hostname, None, type=socket.SOCK_STREAM)}
+            ip = ipaddress.ip_address(hostname)
+            if not ip.is_global:
+                raise SearchError(f"URL hostname resolves to a non-public address: {hostname}", retryable=False)
+            return
+        except ValueError:
+            pass
+        try:
+            addresses = {record[4][0] for record in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)}
         except socket.gaierror as exc:
-            raise SearchError(f"URL hostname cannot be resolved: {parsed.hostname}", retryable=False) from exc
+            raise SearchError(f"URL hostname cannot be resolved: {hostname}", retryable=False) from exc
         if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
-            raise SearchError(f"URL hostname resolves to a non-public address: {parsed.hostname}", retryable=False)
+            raise SearchError(f"URL hostname resolves to a non-public address: {hostname}", retryable=False)

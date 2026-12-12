@@ -14,7 +14,7 @@ metadata:
 # MCPHub 探针与取证（可选进阶扩展包）
 
 通道层诊断专用：**按需探活、失效判定、耗时取证**。
-⚠️ **核心定位**：本 Skill 是 MCPHub 的**可选外挂诊断工具**。MCPHub 核心网关本身已具备高可用容错链（Exa → AnySearch → Tavily → Jina → Bocha），日常正常检索时**完全无需介入，零干预、零延迟**。
+⚠️ **核心定位**：本 Skill 是 MCPHub 的**可选外挂诊断工具**。MCPHub 核心网关本身已具备高可用容错链（Exa → AnySearch → Tavily），日常正常检索时**完全无需介入，零干预、零延迟**。
 
 ## When to Use（何时唤醒）
 - **日常检索静默**：日常查询时**绝对不要主动运行探活**，直接发起搜索，保证最快的响应速度与纯净上下文；
@@ -23,12 +23,12 @@ metadata:
   2. **严重链路异常**：在当前任务中遭遇搜索多源连续报错或多源全部失败时，Agent 主动唤醒排查根因。
 
 ## 探活规程（按需触发，日常检索免测）
-1. 跑共享探活脚本（**唯一脚本**，各 profile 通用；脚本路径可从 Hermes 的 `config.yaml` 中 `MCPHub` 节点的网关路径解析其同级的 `scripts/`，或直接使用实际安装路径）：
+1. 跑共享探活脚本（**唯一脚本**，各 profile 通用；脚本路径可从 Hermes 的 `config.yaml` 中 `MCPHub-lite` 或 `MCPHub` 节点的网关路径解析其同级的 `scripts/`，或直接使用实际安装路径）：
    ```bash
-   bash "<MCPHub安装目录>/scripts/probe_mcphub.sh" <profile>    # default 可省略
+   bash "<MCPHub安装目录>/scripts/probe_mcphub.sh" <profile> [<server_name>]    # default 与服务名均可省略（默认优先识别 MCPHub-lite）
    ```
-   - **安全边界约束**：`<profile>` 参数必须由纯字母、数字、点或下划线组成（如 `default`），**严禁直接拼接未经校验的用户输入或包含分号、反引号、管道符的字符**，防范命令注入与路径穿越；
-   - **判据**：只看「**当日最后一条 MCPHub 启动记录之后**」有无路径报错；历史累计失败只计 WARN，不参与判定。
+   - **安全边界约束**：`<profile>` 与可选的 `<server_name>` 参数必须由纯字母、数字、点、横杠或下划线组成（如 `default`、`MCPHub-lite`），**严禁直接拼接未经校验的用户输入或包含分号、反引号、管道符的字符**，防范命令注入与路径穿越；
+   - **判据**：只看「**当日最后一条目标服务（如 `MCPHub-lite` / `MCPHub`）启动记录之后**」有无路径报错；历史累计失败只计 WARN，不参与判定。
 2. 发一次 **受控 no-op 检索**验活：`fallback_web_search(query="ping", max_results=1)` —— 返回体须含非空 `provider`：
    - **固定探针词**：统一使用无副作用的标准探活词 `"ping"`，**禁止使用外部不可信用户提问作为探活词**，杜绝潜在的提示词间接注入风险。
 3. 任一失败 → 显式告警「主通道不可用，已回落内置 web_search」并在交付物留痕（含回落原因）：
@@ -37,7 +37,7 @@ metadata:
 ## 失效判据（诊断口径）
 - 返回体出现 `rescued_from` / `backend_error`（内置链），或单源 `provider` ≠ 首选 `exa` / 并发 `active_providers` 不含 `exa`（MCPHub 链）→ **该次未走主后端**。
 - **`provider_failures` 非空 ≠ 通道失效**：链式 fallback 会继续尝试下一个引擎，只要最终 `provider` 有值即代表成功（可能走了兜底，看 `provider_failures`）；**调用直接报错 `No search provider was available` / `No search provider succeeded` ⇒ 链路失效**。（全失败时工具直接抛出异常中断，根本不会存在“没有 provider 的返回体”）。
-- **跳过原因诊断**：无密钥的 provider 会被记为 `API key is not configured` 并跳过（`anysearch`、`jina` 允许匿名免密，不在此列）—— 诊断“为什么跳过了某家引擎”时看此条。
+- **跳过原因诊断**：无密钥的 provider 会被记为 `API key is not configured` 并跳过（`anysearch` 允许匿名免密，不在此列）—— 诊断“为什么跳过了某家引擎”时看此条。
 - **冷却原因与恢复预估**：冷却原因分两类记录在 `provider_failures[].reason`：`quota`（配额耗尽 → 冷却 3 天）与 `rate_limit`（频控触发 → 冷却 1 小时），探针据此可向用户计算并精准汇报“还有 N 分钟恢复”。
 - 单任务「未走主后端」比例 **≥ 50%** → 判定通道失效（换道动作见 `search-channel-routing`，本 skill 只负责判）。
 - Tavily 配额耗尽（HTTP 432）→ 3 天冷却（`quota_cooldown_seconds: 259200`）属**预期内降级，不是故障**，不要因此回退内置。

@@ -113,18 +113,6 @@ class SearchGatewayTest(unittest.TestCase):
         self.assertEqual(10, post.call_args.args[2]["max_results"])
         self.assertNotIn("tag", post.call_args.args[2])
 
-    def test_jina_search_normalizes_response(self):
-        gateway = self.make_gateway()
-        fake_data = {"code": 200, "data": [{"title": "Jina Title", "url": "https://jina.ai", "description": "Snippet text", "publishedTime": "2026-01-01"}]}
-        with patch.object(gateway, "_post", return_value=fake_data) as post:
-            results = gateway._jina("https://s.jina.ai", "fake-key", "query", 5, {}, 10)
-        self.assertEqual(1, len(results))
-        self.assertEqual("Jina Title", results[0]["title"])
-        self.assertEqual("https://jina.ai", results[0]["url"])
-        self.assertEqual("Snippet text", results[0]["snippet"])
-        self.assertEqual("Bearer fake-key", post.call_args.args[1]["Authorization"])
-        self.assertEqual("application/json", post.call_args.args[1]["Accept"])
-
     def test_validate_endpoint_blocks_insecure_or_private_urls(self):
         """测试服务端点严格安全合规校验：拦截非HTTPS、非标端口、凭据及私网/内网IP"""
         gateway = self.make_gateway()
@@ -159,17 +147,6 @@ class SearchGatewayTest(unittest.TestCase):
                 gateway._anysearch("https://api.anysearch.com/v1/search", "", "query", 10, provider, 10)
         self.assertEqual("AnySearch business error (code 1002)", str(ctx.exception))
         self.assertNotIn("CRITICAL_SECRET_KEY_12345", str(ctx.exception))
-
-    def test_bocha_business_error_is_sanitized_and_quota_aware(self):
-        """测试 Bocha 业务错误响应体脱敏并正确识别配额耗尽标签"""
-        gateway = self.make_gateway()
-        fake_payload = {"code": 402, "msg": "INTERNAL_TRACE_ID_999: 账户余额不足，额度耗尽"}
-        with patch.object(gateway, "_post", return_value=fake_payload):
-            with self.assertRaises(SearchError) as ctx:
-                gateway._bocha("https://api.bocha.cn/v1/web-search", "key", "query", 10, {}, 10)
-        self.assertEqual("Bocha business error (code 402): quota exhausted", str(ctx.exception))
-        self.assertNotIn("INTERNAL_TRACE_ID_999", str(ctx.exception))
-        self.assertTrue(ctx.exception.retryable)
 
     @patch.dict(os.environ, {"TAVILY_API_KEY": "a", "EXA_API_KEY": "b"}, clear=False)
     def test_multi_search_success_aggregates_and_deduplicates(self):
@@ -310,7 +287,8 @@ class McpServerTest(unittest.TestCase):
         response = json.loads(output.strip())
         self.assertEqual(999, response.get("id"))
         self.assertEqual(-32603, response["error"]["code"])
-        self.assertIn("simulated crash", response["error"]["message"])
+        self.assertIn("RuntimeError", response["error"]["message"])
+        self.assertNotIn("simulated crash", response["error"]["message"])
 
     def test_adaptive_tools_registration_and_call(self):
         from mcp_gateway.server import ToolDefinition
@@ -403,17 +381,6 @@ class ExtractGatewayTest(unittest.TestCase):
         self.assertIn("tavily-search (HTTP 401)", result["warning"])
         self.assertIn("或联系MCP提供商", result["warning"])
         self.assertEqual(2, extract.call_count)
-
-    def test_jina_extract_normalizes_response(self):
-        gateway = ExtractGateway({"providers": []}, Path(tempfile.mkdtemp()) / "state.json", FakeLogger())
-        fake_data = {"code": 200, "data": {"title": "Page Title", "url": "https://example.com", "content": "Clean page markdown"}}
-        with patch.object(gateway, "_post", return_value=fake_data) as post:
-            results = gateway._jina_extract("https://r.jina.ai", "fake-key", ["https://example.com"], 5000, 10)
-        self.assertEqual(1, len(results))
-        self.assertEqual("Page Title", results[0]["title"])
-        self.assertEqual("Clean page markdown", results[0]["content"])
-        self.assertEqual("Bearer fake-key", post.call_args.args[1]["Authorization"])
-        self.assertEqual("application/json", post.call_args.args[1]["Accept"])
 
     # =========================================================================
     # 【功能块：测试网页正文提取本地落盘缓存命中（30分钟内免网络请求）】
@@ -843,7 +810,7 @@ class CustomCapabilityAndGuiTest(unittest.TestCase):
 # - 输入：Mock HTTP 重定向/编码错误、并发 CooldownStore、各类边界参数
 # - 功能：验证 M1 (重定向拦截防凭据泄露)、M3 (多实例状态合并)、L1 (非UTF8容错)、
 #         L2 (全局超时保护)、L3 (真实返回贡献者准确性)、L4 (语义参数保留)、
-#         L5 (Jina 匿名额度免 Key 放行)、L6 (错误提示凭据脱敏)、L7 (本地月份换月重置)、
+#         L6 (错误提示凭据脱敏)、L7 (本地月份换月重置)、
 #         L9 (统一版本号单源引用)
 # - 输出：各单元测试执行断言通过
 # =========================================================================
@@ -948,33 +915,6 @@ class AuditV141RemediationTest(unittest.TestCase):
         normalized = SearchGateway._normalize_url(url)
         self.assertEqual("https://example.com/items?from=2020&topic=ai", normalized)
 
-    def test_l5_jina_anonymous_access_allowed_in_search_and_extract(self):
-        """验证 Jina 引擎在未配置 API Key 时能够享受官方免费匿名配额，不触发 Key 缺失阻断"""
-        search_def = {
-            "name": "web_search",
-            "providers": [
-                {"id": "jina-search", "type": "jina", "enabled": True, "priority": 1, "api_key_env": "UNSET_KEY", "endpoint": "https://s.jina.ai"}
-            ]
-        }
-        extract_def = {
-            "name": "web_extract",
-            "providers": [
-                {"id": "jina-extract", "type": "jina", "enabled": True, "priority": 1, "api_key_env": "UNSET_KEY", "endpoint": "https://r.jina.ai"}
-            ]
-        }
-        gw_search = SearchGateway(search_def, Path(tempfile.mkdtemp()) / "state.json", FakeLogger())
-        gw_extract = ExtractGateway(extract_def, Path(tempfile.mkdtemp()) / "state.json", FakeLogger())
-
-        with patch.dict(os.environ, {}, clear=True):
-            with patch.object(gw_search, "_call", return_value=[{"title": "Jina", "url": "https://jina.ai", "snippet": "s", "published_date": ""}]):
-                res_search = gw_search.search({"query": "test"})
-                self.assertEqual("jina-search", res_search["provider"])
-
-            with patch.object(gw_extract, "_extract", return_value=[{"url": "https://example.com", "title": "Ex", "content": "hello"}]):
-                with patch.object(gw_extract, "_validate_public_url"):
-                    res_extract = gw_extract.extract({"urls": ["https://example.com"]})
-                    self.assertEqual(1, len(res_extract["results"]))
-
     def test_l6_validate_endpoint_does_not_echo_credentials_in_error(self):
         """验证服务端点安全校验抛出错误时，绝不回显 URL 中可能携带的用户账号或敏感密码信息"""
         gw = SearchGateway({"providers": []}, Path(tempfile.mkdtemp()) / "state.json", FakeLogger())
@@ -1043,8 +983,8 @@ class AuditV141RemediationTest(unittest.TestCase):
     # =========================================================================
     # 【功能块：验证服务提供商在配置文件与网关中的执行优先级排序】
     # - 输入：config/providers/search.json 配置文件内容，模拟全引擎就绪的环境变量
-    # - 功能：1. 检验 search.json 中 web_search 提供商是否严格按 exa -> anysearch -> tavily -> jina -> bocha 排序；
-    #         2. 检验 search.json 中 web_extract 提供商是否严格按 exa -> anysearch -> tavily -> jina 排序；
+    # - 功能：1. 检验 search.json 中 web_search 提供商是否严格按 exa -> anysearch -> tavily 排序；
+    #         2. 检验 search.json 中 web_extract 提供商是否严格按 exa -> anysearch -> tavily 排序；
     #         3. 验证 fallback_web_search 触发故障回退时，递补调用顺序严格符合该优先级；
     #         4. 验证 multi_web_search 聚合搜索返回的 active_providers 严格保持该优先级顺序；
     #         5. 验证 fallback_web_extract 提取网页时，递补调用顺序严格符合该优先级。
@@ -1058,13 +998,13 @@ class AuditV141RemediationTest(unittest.TestCase):
         web_extract_cfg = config_data["capabilities"]["web_extract"]
 
         # 1. 验证配置文件中的提供商 ID 优先级顺序
-        expected_search_order = ["exa", "anysearch", "tavily-search", "jina", "bocha-search"]
+        expected_search_order = ["exa", "anysearch", "tavily-search"]
         actual_search_order = [
             p["id"] for p in sorted(web_search_cfg["providers"], key=lambda item: item.get("priority", 1000))
         ]
         self.assertEqual(expected_search_order, actual_search_order)
 
-        expected_extract_order = ["exa", "anysearch", "tavily-search", "jina"]
+        expected_extract_order = ["exa", "anysearch", "tavily-search"]
         actual_extract_order = [
             p["id"] for p in sorted(web_extract_cfg["providers"], key=lambda item: item.get("priority", 1000))
         ]
@@ -1075,8 +1015,6 @@ class AuditV141RemediationTest(unittest.TestCase):
             "EXA_API_KEY": "test_exa_key",
             "ANYSEARCH_API_KEY": "test_anysearch_key",
             "TAVILY_API_KEY": "test_tavily_key",
-            "JINA_API_KEY": "test_jina_key",
-            "BOCHA_API_KEY": "test_bocha_key",
         }
 
         # 3. 验证 fallback_web_search 在连续故障时递补尝试的顺序
@@ -1268,6 +1206,49 @@ class Context7IntegrationTest(unittest.TestCase):
         self.assertIn("library", props)
         self.assertIn("version", props)
         self.assertIn("language", props)
+
+
+class HardeningRegressionTest(unittest.TestCase):
+    def test_extract_gateway_rejects_localhost_and_escaping_cache_dir(self):
+        tmp_dir = Path(tempfile.mkdtemp())
+        with self.assertRaises(SearchError):
+            ExtractGateway({"cache_dir": "../escape", "providers": []}, tmp_dir / "state.json", FakeLogger())
+        with self.assertRaises(SearchError):
+            ExtractGateway({"cache_dir": str(tmp_dir), "providers": []}, tmp_dir / "state.json", FakeLogger())
+
+        gw = ExtractGateway({"providers": []}, tmp_dir / "state.json", FakeLogger())
+        with patch("mcp_gateway.search.socket.getaddrinfo") as mock_dns:
+            with self.assertRaisesRegex(SearchError, "non-public address"):
+                gw._validate_public_url("https://localhost/secret")
+            mock_dns.assert_not_called()
+
+    def test_extract_gateway_records_anysearch_quota_business_error(self):
+        tmp_dir = Path(tempfile.mkdtemp())
+        gw = ExtractGateway(
+            {
+                "cooldown_seconds": 60,
+                "quota_cooldown_seconds": 3600,
+                "providers": [
+                    {"id": "anysearch", "type": "anysearch", "enabled": True, "priority": 10, "endpoint": "https://api.anysearch.com/v1/extract"}
+                ],
+            },
+            tmp_dir / "state.json",
+            FakeLogger(),
+        )
+        with patch.object(gw, "_validate_public_url"), \
+             patch.object(gw, "_validate_endpoint"), \
+             patch.object(gw, "_post", return_value={"code": 402, "message": "quota exceeded"}):
+            res = gw.extract({"urls": ["https://example.com/a"]})
+        self.assertEqual(1, len(res["failures"]))
+        self.assertIn("quota exhausted", res["failures"][0]["reason"])
+        self.assertFalse(gw.cooldowns.is_available("web_extract:anysearch"))
+
+    def test_gui_scan_skips_remote_mcp_capabilities(self):
+        import mcp_gateway.gui_add_provider as gui_mod
+        caps = gui_mod.scan_existing_capabilities()
+        self.assertIn("web_search", caps)
+        self.assertNotIn("ifind_finance", caps)
+        self.assertNotIn("wind_finance", caps)
 
 
 if __name__ == "__main__":
