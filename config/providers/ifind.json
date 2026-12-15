@@ -3,6 +3,7 @@
     "ifind_finance": {
       "mode": "remote_mcp",
       "enabled": true,
+      "priority": 20,
       "env_key": "IFIND_MCP_TOKEN",
       "auth_prefix": "",
       "user_agent": "MCPHub-lite",

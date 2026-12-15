@@ -3,6 +3,7 @@
     "wind_finance": {
       "mode": "remote_mcp_v3",
       "enabled": true,
+      "priority": 10,
       "endpoint": "https://mcp.wind.com.cn/vserver_wind_tools/mcp/",
       "env_key": "WIND_API_KEY",
       "auth_prefix": "Bearer ",

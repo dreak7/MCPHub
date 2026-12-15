@@ -44,6 +44,21 @@ _SECURE_OPENER = _build_secure_opener()
 _MAX_PROVIDER_RESPONSE_BYTES = 5 * 1024 * 1024
 _BLOCKED_PARAM_KEYS = frozenset({"__proto__", "prototype", "constructor"})
 _PLACEHOLDER_TOKENS = frozenset({"", "your ifind-mcp key", "your_ifind_mcp_token"})
+_QUOTA_HINTS = (
+    "quota",
+    "rate limit",
+    "too many requests",
+    "insufficient balance",
+    "out of credit",
+    "usage limit",
+    "exceeded",
+    "配额",
+    "额度",
+    "限流",
+    "余额不足",
+    "用量超限",
+    "次数",
+)
 
 
 def _validate_params(params: Any) -> None:
@@ -251,13 +266,7 @@ class IFindGateway:
                 return int(resp.status), resp_headers, parsed
         except HTTPError as exc:
             status = int(exc.code)
-            if status in (401, 403):
-                raise SearchError(
-                    f"iFinD authentication or permission failed (HTTP {status}). Check {self.env_key}.",
-                    retryable=False,
-                    status=status,
-                ) from exc
-            if status == 429:
+            if status in (402, 429, 432):
                 self.cooldowns.set(
                     provider_key,
                     self.quota_cooldown_seconds,
@@ -265,9 +274,37 @@ class IFindGateway:
                     api_key=token,
                 )
                 raise SearchError(
-                    f"iFinD quota or rate limit exceeded for domain '{domain}' (HTTP 429).",
+                    f"iFinD quota or rate limit exceeded for domain '{domain}' (HTTP {status}).",
                     retryable=True,
-                    status=429,
+                    status=status,
+                ) from exc
+            if status == 403:
+                try:
+                    err_hint = exc.read(4096).decode("utf-8", errors="replace").lower()
+                except Exception:
+                    err_hint = ""
+                if any(h in err_hint for h in _QUOTA_HINTS):
+                    self.cooldowns.set(
+                        provider_key,
+                        self.quota_cooldown_seconds,
+                        reason_type="quota",
+                        api_key=token,
+                    )
+                    raise SearchError(
+                        f"iFinD quota or rate limit exceeded for domain '{domain}' (HTTP 403).",
+                        retryable=True,
+                        status=403,
+                    ) from exc
+                raise SearchError(
+                    f"iFinD authentication or permission failed (HTTP {status}). Check {self.env_key}.",
+                    retryable=False,
+                    status=status,
+                ) from exc
+            if status == 401:
+                raise SearchError(
+                    f"iFinD authentication or permission failed (HTTP {status}). Check {self.env_key}.",
+                    retryable=False,
+                    status=status,
                 ) from exc
             raise SearchError(
                 f"iFinD upstream HTTP error for domain '{domain}' (HTTP {status}).",
@@ -392,7 +429,16 @@ class IFindGateway:
         if isinstance(data, dict) and "error" in data:
             err_obj = data["error"]
             err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+            err_msg = str(err_obj.get("message", "") if isinstance(err_obj, dict) else err_obj).lower()
             self.logger.warning("iFinD tools/list returned JSON-RPC error (code=%s)", err_code)
+            if any(h in err_msg for h in _QUOTA_HINTS):
+                self.cooldowns.set(
+                    f"ifind:{domain}",
+                    self.quota_cooldown_seconds,
+                    reason_type="quota",
+                    api_key=token,
+                )
+                raise SearchError(f"iFinD quota exceeded for domain '{domain}'", retryable=True)
             suffix = f" (code {err_code})" if isinstance(err_code, int) else ""
             raise SearchError(f"iFinD tools/list failed{suffix}", retryable=False)
 
@@ -447,11 +493,30 @@ class IFindGateway:
         if isinstance(data, dict) and "error" in data:
             err_obj = data["error"]
             err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+            err_msg = str(err_obj.get("message", "") if isinstance(err_obj, dict) else err_obj).lower()
             self.logger.warning("iFinD tool '%s' returned JSON-RPC error (code=%s)", tool_name, err_code)
+            if any(h in err_msg for h in _QUOTA_HINTS):
+                self.cooldowns.set(
+                    f"ifind:{domain}",
+                    self.quota_cooldown_seconds,
+                    reason_type="quota",
+                    api_key=token,
+                )
+                raise SearchError(f"iFinD quota exceeded for domain '{domain}'", retryable=True)
             suffix = f" (code {err_code})" if isinstance(err_code, int) else ""
             raise SearchError(f"iFinD tool '{tool_name}' failed{suffix}", retryable=False)
 
         result = data.get("result", data) if isinstance(data, dict) else data
+        if isinstance(result, dict) and result.get("isError") is True:
+            raw_text = json.dumps(result.get("content", ""), ensure_ascii=False).lower()
+            if any(h in raw_text for h in _QUOTA_HINTS):
+                self.cooldowns.set(
+                    f"ifind:{domain}",
+                    self.quota_cooldown_seconds,
+                    reason_type="quota",
+                    api_key=token,
+                )
+                raise SearchError(f"iFinD quota exceeded for domain '{domain}'", retryable=True)
         return {
             "domain": domain,
             "tool_name": tool_name,
@@ -463,13 +528,14 @@ def build_ifind_tools(
     cap_def: dict[str, Any],
     cooldown_store: CooldownStore,
     logger: logging.Logger | None = None,
+    gateway: IFindGateway | None = None,
 ) -> dict[str, tuple[dict[str, Any], Callable[[dict[str, Any]], dict[str, Any]]]]:
     """Build MCP tool schemas and handlers for an enabled iFinD remote_mcp capability."""
     if not cap_def.get("enabled", True):
         return {}
 
-    gateway = IFindGateway(cap_def, cooldown_store, logger=logger)
-    domain_list = sorted(gateway.domains.keys())
+    gw = gateway or IFindGateway(cap_def, cooldown_store, logger=logger)
+    domain_list = sorted(gw.domains.keys())
     if not domain_list:
         return {}
 
@@ -529,6 +595,6 @@ def build_ifind_tools(
     }
 
     return {
-        "ifind_list_tools": (list_schema, gateway.list_tools),
-        "ifind_call_tool": (call_schema, gateway.call_tool),
+        "ifind_list_tools": (list_schema, gw.list_tools),
+        "ifind_call_tool": (call_schema, gw.call_tool),
     }

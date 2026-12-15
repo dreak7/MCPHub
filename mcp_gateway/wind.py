@@ -27,7 +27,21 @@ _DEFAULT_ENDPOINT = "https://mcp.wind.com.cn/vserver_wind_tools/mcp/"
 _DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 _DEFAULT_CLIENT_VERSION = "3.0.0"
 _DEFAULT_USER_AGENT = "MCPHub-lite/3.0.0"
-_QUOTA_HINTS = ("quota", "rate limit", "too many requests", "配额", "额度", "限流")
+_QUOTA_HINTS = (
+    "quota",
+    "rate limit",
+    "too many requests",
+    "insufficient balance",
+    "out of credit",
+    "usage limit",
+    "exceeded",
+    "配额",
+    "额度",
+    "限流",
+    "余额不足",
+    "用量超限",
+    "次数",
+)
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -298,10 +312,19 @@ class WindV3Gateway:
                 return parsed, resp_headers
         except HTTPError as exc:
             status = getattr(exc, "code", 0)
-            if status in (402, 429):
+            if status in (402, 429, 432):
                 self._trigger_cooldown(f"http_{status}", api_key=api_key)
                 raise SearchError(f"Wind upstream quota/rate limit reached (HTTP {status})", retryable=True) from exc
-            if status in (401, 403):
+            if status == 403:
+                try:
+                    err_hint = exc.read(4096).decode("utf-8", errors="replace").lower()
+                except Exception:
+                    err_hint = ""
+                if any(h in err_hint for h in _QUOTA_HINTS):
+                    self._trigger_cooldown("http_403_quota", api_key=api_key)
+                    raise SearchError("Wind upstream quota/rate limit reached (HTTP 403)", retryable=True) from exc
+                raise SearchError("Wind authentication or authorization failed (HTTP 403)", retryable=False) from exc
+            if status == 401:
                 raise SearchError(f"Wind authentication or authorization failed (HTTP {status})", retryable=False) from exc
             raise SearchError(f"Wind upstream HTTP error (status {status})", retryable=True) from exc
         except URLError as exc:
@@ -486,12 +509,13 @@ def build_wind_tools(
     cap_def: dict[str, Any],
     cooldown_store: CooldownStore | None = None,
     logger: logging.Logger | None = None,
+    gateway: WindV3Gateway | None = None,
 ) -> dict[str, tuple[dict[str, Any], Callable[[dict[str, Any]], dict[str, Any]]]]:
     """Build MCP tool schemas and handlers for an enabled Wind v3 remote_mcp_v3 capability."""
     if not cap_def.get("enabled", True):
         return {}
 
-    gateway = WindV3Gateway(cap_def, cooldown_store=cooldown_store, logger=logger)
+    gw = gateway or WindV3Gateway(cap_def, cooldown_store=cooldown_store, logger=logger)
 
     search_schema = {
         "name": "wind_search_tools",
@@ -546,6 +570,6 @@ def build_wind_tools(
     }
 
     return {
-        "wind_search_tools": (search_schema, gateway.search_tools),
-        "wind_call_tool": (call_schema, gateway.call_tool),
+        "wind_search_tools": (search_schema, gw.search_tools),
+        "wind_call_tool": (call_schema, gw.call_tool),
     }

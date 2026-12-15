@@ -247,6 +247,27 @@ class TestIFindGateway(unittest.TestCase):
         self.assertIn("-32000", str(ctx.exception))
         self.assertNotIn(secret_msg, str(ctx.exception))
 
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_jsonrpc_quota_error_triggers_cooldown(self, mock_open, _mock_dns) -> None:
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}', headers={"Mcp-Session-Id": "s1"})
+            if method == "notifications/initialized":
+                return _FakeResponse(b"")
+            return _FakeResponse(
+                json.dumps({"jsonrpc": "2.0", "id": payload["id"], "error": {"code": 429, "message": "quota exceeded"}}).encode()
+            )
+
+        mock_open.side_effect = fake_open
+        gw = IFindGateway(_sample_config(), self.cooldowns)
+        with self.assertRaises(SearchError) as ctx:
+            gw.list_tools({"domain": "stock"})
+        self.assertTrue(ctx.exception.retryable)
+        self.assertFalse(self.cooldowns.is_available("ifind:stock", current_key="test-raw-token-123"))
+
 
 if __name__ == "__main__":
     unittest.main()

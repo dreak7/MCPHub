@@ -14,19 +14,14 @@
 
 - `code_docs_search`：基于 Context7 的编程语言、框架与库文档及代码示例检索。
 
-### 同花顺 iFinD 金融数据 (`config/providers/ifind.json`)
+### 统一金融数据聚合调度 (`config/providers/wind.json` + `config/providers/ifind.json`)
 
-通过 `remote_mcp` 模式（Streamable HTTP MCP 协议）接入同花顺 iFinD 的 13 个金融数据域（`stock`、`fund`、`edb`、`news`、`bond`、`global_stock`、`index`、`future`、`enterprise`、`law`、`market`、`selfstock`、`help`）：
+通过配置驱动的 `priority` 优先级机制统一调度金融数据源（默认以 **Wind (`priority: 10`)** 为主力数据源，**iFinD (`priority: 20`)** 为备份数据源；无需改动任何代码，调换两份配置中的 `priority` 数值即可切换主力源）：
 
-- `ifind_list_tools`：查询指定 iFinD 数据域下可用的工具名称与参数 Schema（支持内存缓存与 `refresh` 强制刷新）。
-- `ifind_call_tool`：调用指定 iFinD 数据域下的具体金融数据工具（行情、财务、基金、宏观 EDB、新闻、债券、期货、全球股票、指数、企业及法律数据等）。
+- `finance_discover`：按配置优先级发现金融工具与参数 Schema。默认优先调用 Wind 自然语言工具检索；当主源未配置密钥、处于冷却期或发生 `402`/`429`/`432` 额度耗尽时，在同一次调用内自动递补切换至备份源 iFinD（默认 `stock` 域，支持 13 个领域）。
+- `finance_execute`：使用 `finance_discover` 返回的 `active_source` 与原厂 `tool_name` / `arguments` 透传执行（不重命名各源底层数据接口）。
 
-### 万得 Wind 金融数据 (`config/providers/wind.json`)
-
-通过 `remote_mcp_v3` 模式（Streamable HTTP MCP v3 / `search-call-v1` 协议）接入万得 Wind AI FinMarket 金融数据服务（覆盖 A 股、全球股票、基金/ETF、指数、债券、宏观 EDB、公告、新闻及分析工具）：
-
-- `wind_search_tools`：通过自然语言问题检索可用的 Wind 金融数据工具名称与参数 Schema（`top_k` 支持 1–10）。
-- `wind_call_tool`：调用 `wind_search_tools` 返回的具体 Wind 金融数据工具，传入标准 JSON 对象参数即可，网关自动处理 Wind v3 参数序列化与调用超时重试。
+默认隐藏底层 4 个独立直连工具（`wind_search_tools`、`wind_call_tool`、`ifind_list_tools`、`ifind_call_tool`），防止模型绕过主源调度；如需同时放开直连工具，可在 `config/gateway.json` 中将 `"finance_expose_direct_tools"` 设为 `true`。
 
 ## 配置与启动
 
@@ -59,7 +54,7 @@ python mcp_gateway --config <项目目录>/config/gateway.json
 python -m unittest discover -s tests
 ```
 
-当前测试套件共 88 项。
+当前测试套件共 97 项。
 
 可选运行诊断探活脚本检查 Hermes Desktop 挂载状态（优先自动探测 `MCPHub-lite`，向后兼容 `MCPHub`）：
 
@@ -69,6 +64,7 @@ bash scripts/probe_mcphub.sh [<profile>] [<server_name>]
 
 ## 最近更新
 
+- **统一金融主备路由与自动递补**：新增 `mcp_gateway/finance_router.py`，对外统一暴露 `finance_discover` 与 `finance_execute`（默认隐藏底层 4 个独立工具，可通过 `config/gateway.json` 的 `finance_expose_direct_tools` 开启）；默认以 Wind（`priority: 10`）为主力数据源、iFinD（`priority: 20`）为备份数据源，Wind 额度满或冷却时自动递补 iFinD，无需重命名各源底层数据接口，且改 `priority` 即可切换主源；同步对齐 Wind 与 iFinD 对 HTTP `402`/`429`/`432`、配额类 `403` 及 JSON-RPC 配额错误的持久化冷却识别与容错路由。
 - **精简检索链路**：移除 Bocha 与 Jina 网页搜索/提取适配器及相应密钥配置，聚焦 `Exa` → `AnySearch` → `Tavily` 三路高可用检索梯度。
 - **兼容 `MCPHub-lite` 探活**：更新 `scripts/probe_mcphub.sh` 与 `mcphub-probe/SKILL.md`，支持自动识别 `MCPHub-lite` / `MCPHub` 节点、可选指定服务名及常见 Hermes 配置目录探测。
 - **冷却闭环与安全加固**：打通 Wind 与 `CooldownStore` 持久化冷却及换 Key 自动解冻；强化 iFinD TLSv1.2+ 与 JSON-RPC 错误脱敏、网关外层异常脱敏、并发锁及 `cache_dir` 越界校验；过滤 GUI 向导对 `remote_mcp` 远程分类的误编辑。

@@ -9,8 +9,6 @@ import os
 import sys
 import threading
 import time
-from .ifind import build_ifind_tools
-from .wind import build_wind_tools
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +16,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .config import ConfigError, load_config, resolve_project_path
+from .finance_router import build_finance_router_tools
 from .search import CooldownStore, ExtractGateway, SearchError, SearchGateway
 
 SEARCH_TOOL_SCHEMA = {
@@ -286,22 +285,14 @@ def main() -> None:
             tools["fallback_web_extract"] = ToolDefinition(schema=EXTRACT_TOOL_SCHEMA, handler=extract_gw.extract)
 
         # 动态自适应挂载扩展能力：遍历所有自定义能力分类 (例如 coding、remote_mcp 等)
+        finance_caps: list[tuple[str, dict[str, Any]]] = []
         for cap_name, cap_def in capabilities.items():
             if cap_name in ("web_search", "web_extract"):
                 continue
             if not isinstance(cap_def, dict):
                 continue
-            if cap_def.get("mode") == "remote_mcp":
-                for tool_name, (tool_schema, tool_handler) in build_ifind_tools(
-                    cap_def, cooldown_store, logger=logger
-                ).items():
-                    tools[tool_name] = ToolDefinition(schema=tool_schema, handler=tool_handler)
-                continue
-            if cap_def.get("mode") == "remote_mcp_v3":
-                for tool_name, (tool_schema, tool_handler) in build_wind_tools(
-                    cap_def, cooldown_store, logger=logger
-                ).items():
-                    tools[tool_name] = ToolDefinition(schema=tool_schema, handler=tool_handler)
+            if cap_def.get("mode") in ("remote_mcp", "remote_mcp_v3"):
+                finance_caps.append((cap_name, cap_def))
                 continue
             if "providers" in cap_def:
                 cap_def.setdefault("name", cap_name)
@@ -321,6 +312,16 @@ def main() -> None:
                 }
                 handler = custom_gw.multi_search if is_multi else custom_gw.search
                 tools[cap_name] = ToolDefinition(schema=custom_schema, handler=handler)
+
+        if finance_caps:
+            expose_direct = config.get("finance_expose_direct_tools") is True
+            for tool_name, (tool_schema, tool_handler) in build_finance_router_tools(
+                finance_caps,
+                cooldown_store,
+                logger=logger,
+                expose_direct_tools=expose_direct,
+            ).items():
+                tools[tool_name] = ToolDefinition(schema=tool_schema, handler=tool_handler)
 
         if not tools:
             raise ConfigError("No runnable tools could be initialized from configured capabilities")
