@@ -226,14 +226,16 @@ def run_hermes_test(paths: dict[str, Path]) -> None:
             input=payload,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
             check=False,
             cwd=str(paths["root"]),
         )
         if res.returncode != 0:
-            print(f"当前 MCPHub 服务启动失败：{res.stderr.strip()}")
+            print(f"当前 MCPHub 服务启动失败：{(res.stderr or '').strip()}")
         else:
-            responses = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+            responses = [json.loads(line) for line in (res.stdout or "").splitlines() if line.strip()]
             tools_response = next(response for response in responses if response.get("id") == 2)
             tools = tools_response["result"]["tools"]
             print(f"✓ 当前项目连接成功：{paths['root']}")

@@ -268,6 +268,41 @@ class TestIFindGateway(unittest.TestCase):
         self.assertTrue(ctx.exception.retryable)
         self.assertFalse(self.cooldowns.is_available("ifind:stock", current_key="test-raw-token-123"))
 
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_http_400_triggers_session_reinit_and_retries(self, mock_open, _mock_dns) -> None:
+        from urllib.error import HTTPError
+        import io
+
+        state = {"init_count": 0, "list_calls": 0}
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                state["init_count"] += 1
+                sid = f"s{state['init_count']}"
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}', headers={"Mcp-Session-Id": sid})
+            if method == "notifications/initialized":
+                return _FakeResponse(b"")
+            state["list_calls"] += 1
+            if state["list_calls"] == 1:
+                raise HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b'{"error":"invalid session test-raw-token-123"}'),
+                )
+            return _FakeResponse(b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_news"}]}}')
+
+        mock_open.side_effect = fake_open
+        gw = IFindGateway(_sample_config(), self.cooldowns)
+        result = gw.list_tools({"domain": "stock"})
+        self.assertEqual(state["init_count"], 2)
+        self.assertEqual(state["list_calls"], 2)
+        self.assertEqual(result["tools"][0]["name"], "search_news")
+
 
 if __name__ == "__main__":
     unittest.main()

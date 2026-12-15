@@ -306,6 +306,22 @@ class IFindGateway:
                     retryable=False,
                     status=status,
                 ) from exc
+            try:
+                err_body = exc.read(512).decode("utf-8", errors="replace")
+            except Exception:
+                err_body = ""
+            err_snippet = " ".join(err_body.split())
+            if token:
+                err_snippet = err_snippet.replace(token, "***")
+            if len(err_snippet) > 200:
+                err_snippet = err_snippet[:200] + "..."
+            if err_snippet:
+                self.logger.warning(
+                    "iFinD upstream HTTP %s for domain '%s': %s",
+                    status,
+                    domain,
+                    err_snippet,
+                )
             raise SearchError(
                 f"iFinD upstream HTTP error for domain '{domain}' (HTTP {status}).",
                 retryable=status >= 500 or status == 404,
@@ -400,9 +416,13 @@ class IFindGateway:
                     domain, payload, token, timeout=self.timeout, session_id=session_id
                 )
             except SearchError as exc:
-                # HTTP 404 on a stateful Streamable HTTP MCP endpoint indicates an expired session.
-                if exc.status == 404 and attempt == 0:
-                    self.logger.info("iFinD session expired for '%s' (HTTP 404); re-initializing", domain)
+                # HTTP 400/404 on a stateful Streamable HTTP MCP endpoint may indicate an expired/invalid session.
+                if exc.status in (400, 404) and attempt == 0:
+                    self.logger.info(
+                        "iFinD session rejected for '%s' (HTTP %s); re-initializing",
+                        domain,
+                        exc.status,
+                    )
                     self._invalidate_session(domain)
                     continue
                 raise
