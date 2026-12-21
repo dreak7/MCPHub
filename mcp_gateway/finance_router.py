@@ -16,6 +16,8 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "a-share": ("stock",),
     "index": ("a-share-index",),
     "a-share-index": ("index",),
+    "future": ("futures",),
+    "futures": ("future",),
 }
 
 
