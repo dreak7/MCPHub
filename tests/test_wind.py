@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 
 def _load_wind_module():
@@ -26,9 +29,10 @@ def _load_wind_module():
     search_mod = types.ModuleType("mcp_gateway.search")
 
     class SearchError(Exception):
-        def __init__(self, message: str, *, retryable: bool) -> None:
+        def __init__(self, message: str, *, retryable: bool, status: int | None = None) -> None:
             super().__init__(message)
             self.retryable = retryable
+            self.status = status
 
     class CooldownStore:
         def __init__(self) -> None:
@@ -240,9 +244,6 @@ class WindV3GatewayTests(unittest.TestCase):
                 gw.search_tools({"question": "茅台"})
 
     def test_429_persists_cooldown_and_key_rotation_unfreezes(self) -> None:
-        import io
-        import tempfile
-        from urllib.error import HTTPError
         from mcp_gateway.search import CooldownStore
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -270,7 +271,6 @@ class WindV3GatewayTests(unittest.TestCase):
                     gw_reloaded.search_tools({"question": "茅台"})
 
             # Rotating WIND_API_KEY automatically unfreezes via CooldownStore
-            ok_resp = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode("utf-8")
             with (
                 patch.dict(os.environ, {"WIND_API_KEY": "new-wind-key"}),
                 patch("socket.getaddrinfo", return_value=public_addr),
@@ -288,6 +288,154 @@ class WindV3GatewayTests(unittest.TestCase):
                 mock_open.side_effect = fake_open
                 res = gw_reloaded.search_tools({"question": "茅台"})
                 self.assertEqual(res["upstream_tool"], "market_search_tools")
+
+    def test_search_normalizes_table_and_prevalidates_call_schema(self) -> None:
+        gw = wind.WindV3Gateway(_base_cap_def())
+        table_payload = {
+            "columnNames": ["toolName", "score", "description", "params"],
+            "rows": [[
+                "stock_get_financials",
+                0.96,
+                "查询股票财务报表",
+                json.dumps({
+                    "type": "object",
+                    "properties": {
+                        "windCodes": {"type": "array", "items": {"type": "string"}},
+                        "reportPeriod": {"type": "string"},
+                        "currency": {"type": "string", "enum": ["CNY", "HKD", "USD"]},
+                    },
+                    "required": ["windCodes"],
+                }),
+            ]],
+        }
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                return _FakeResponse(json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {}}).encode())
+            if method == "notifications/initialized":
+                return _FakeResponse(b"")
+            return _FakeResponse(json.dumps({
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "structuredContent": table_payload,
+                    "content": [{"type": "text", "text": json.dumps(table_payload, ensure_ascii=False)}],
+                    "isError": False,
+                },
+            }).encode("utf-8"))
+
+        public_addr = [(2, 1, 6, "", ("1.1.1.1", 443))]
+        with (
+            patch.dict(os.environ, {"WIND_API_KEY": "k"}),
+            patch("socket.getaddrinfo", return_value=public_addr),
+            patch.object(gw._opener, "open", side_effect=fake_open),
+        ):
+            res = gw.search_tools({"question": "华测检测财务报表", "top_k": 5})
+
+        self.assertEqual(res["tool_count"], 1)
+        self.assertEqual(res["tools"][0]["tool_name"], "stock_get_financials")
+        # 宽表去重：重复的 content JSON 文本已被剔除，structuredContent 完整保留
+        self.assertEqual(res["result"]["content"], [])
+        self.assertEqual(res["result"]["structuredContent"], table_payload)
+
+        # 缺失必填项、拼错参数名、标量误传非数组、数字未加引号、非法枚举均在本地零配额拦截
+        with self.assertRaisesRegex(SearchError, "Missing required parameter"):
+            gw.call_tool({"tool_name": "stock_get_financials", "arguments": {}})
+        with self.assertRaisesRegex(SearchError, "did you mean 'windCodes'"):
+            gw.call_tool({"tool_name": "stock_get_financials", "arguments": {"wind_codes": ["300012.SZ"]}})
+        with self.assertRaisesRegex(SearchError, "Wrap single value in a JSON array"):
+            gw.call_tool({"tool_name": "stock_get_financials", "arguments": {"windCodes": "300012.SZ"}})
+        with self.assertRaisesRegex(SearchError, "Keep quotes around numeric strings"):
+            gw.call_tool({"tool_name": "stock_get_financials", "arguments": {"windCodes": ["300012.SZ"], "reportPeriod": 20251231}})
+        with self.assertRaisesRegex(SearchError, "must be one of"):
+            gw.call_tool({"tool_name": "stock_get_financials", "arguments": {"windCodes": ["300012.SZ"], "currency": "EUR"}})
+
+    def test_tool_error_preserves_message_and_does_not_cooldown_on_business_words(self) -> None:
+        gw = wind.WindV3Gateway(_base_cap_def(quota_cooldown_seconds=3600))
+        err_msg = "未识别到有效的金融标的:SMH.N；相近证券：SMH.O(VANECK半导体ETF)；分红次数参数无效"
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                return _FakeResponse(json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {}}).encode())
+            if method == "notifications/initialized":
+                return _FakeResponse(b"")
+            return _FakeResponse(json.dumps({
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"code": "TOOL_ERROR", "message": err_msg}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }).encode("utf-8"))
+
+        public_addr = [(2, 1, 6, "", ("1.1.1.1", 443))]
+        with (
+            patch.dict(os.environ, {"WIND_API_KEY": "k"}),
+            patch("socket.getaddrinfo", return_value=public_addr),
+            patch.object(gw._opener, "open", side_effect=fake_open),
+        ):
+            with self.assertRaises(SearchError) as ctx:
+                gw.call_tool({"tool_name": "stock_get_realtime", "arguments": {"windCode": "SMH.N"}})
+
+        self.assertIn("SMH.O", str(ctx.exception))
+        self.assertFalse(ctx.exception.retryable)
+        self.assertEqual(gw._cooldown_until, 0.0)
+
+    def test_permission_denied_does_not_cooldown_whole_provider(self) -> None:
+        gw = wind.WindV3Gateway(_base_cap_def(quota_cooldown_seconds=3600))
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                return _FakeResponse(json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {}}).encode())
+            if method == "notifications/initialized":
+                return _FakeResponse(b"")
+            return _FakeResponse(json.dumps({
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"code": "PERMISSION_DENIED", "message": "账号没有权限访问该工具"}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }).encode("utf-8"))
+
+        public_addr = [(2, 1, 6, "", ("1.1.1.1", 443))]
+        with (
+            patch.dict(os.environ, {"WIND_API_KEY": "k"}),
+            patch("socket.getaddrinfo", return_value=public_addr),
+            patch.object(gw._opener, "open", side_effect=fake_open),
+        ):
+            with self.assertRaises(SearchError) as ctx:
+                gw.call_tool({"tool_name": "premium_tool", "arguments": {}})
+
+        self.assertIn("PERMISSION_DENIED", str(ctx.exception))
+        self.assertFalse(ctx.exception.retryable)
+        self.assertIsNone(getattr(ctx.exception, "status", None))
+        self.assertEqual(gw._cooldown_until, 0.0)
+
+    def test_http_400_is_not_retryable_and_preserves_status(self) -> None:
+        gw = wind.WindV3Gateway(_base_cap_def())
+        public_addr = [(2, 1, 6, "", ("1.1.1.1", 443))]
+
+        def raise_400(req, timeout=None):
+            raise HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"message":"invalid windCode"}'))
+
+        with (
+            patch.dict(os.environ, {"WIND_API_KEY": "k"}),
+            patch("socket.getaddrinfo", return_value=public_addr),
+            patch.object(gw._opener, "open", side_effect=raise_400),
+        ):
+            with self.assertRaises(SearchError) as ctx:
+                gw.search_tools({"question": "测试"})
+
+        self.assertFalse(ctx.exception.retryable)
+        self.assertEqual(getattr(ctx.exception, "status", None), 400)
+        self.assertIn("invalid windCode", str(ctx.exception))
 
 
 if __name__ == "__main__":

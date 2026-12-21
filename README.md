@@ -18,8 +18,8 @@
 
 通过配置驱动的 `priority` 优先级机制统一调度金融数据源（默认以 **Wind (`priority: 10`)** 为主力数据源，**iFinD (`priority: 20`)** 为备份数据源；无需改动任何代码，调换两份配置中的 `priority` 数值即可切换主力源）：
 
-- `finance_discover`：按配置优先级发现金融工具与参数 Schema。默认优先调用 Wind 自然语言工具检索；当主源未配置密钥、处于冷却期或发生 `402`/`429`/`432` 额度耗尽时，在同一次调用内自动递补切换至备份源 iFinD（默认 `stock` 域，支持 13 个领域）。
-- `finance_execute`：使用 `finance_discover` 返回的 `active_source` 与原厂 `tool_name` / `arguments` 透传执行（不重命名各源底层数据接口）。
+- `finance_discover`：按配置优先级发现金融工具与参数 Schema。默认优先调用 Wind 语义工具检索（默认 `top_k: 5`，建议单次仅查询单一数据类别；返回归一化 `tools` 清单，并缓存 `inputSchema` 供执行前预校验）；当主源未配置密钥、处于冷却期或发生 `402`/`429`/`432` 额度耗尽时，在同一次调用内自动递补切换至备份源 iFinD（默认 `stock` 域，支持 13 个领域）；参数校验错误直接返回调用方，避免误切至备源。
+- `finance_execute`：使用 `finance_discover` 返回的 `active_source` 与原厂 `tool_name` / `arguments` 透传执行（不重命名各源底层数据接口）。Wind 调用前按缓存 Schema 执行类型/必填/枚举预校验，返回 `TOOL_ERROR` 时保留上游修正建议并脱敏密钥；若仅单工具返回 `PERMISSION_DENIED`，不会误触发全源冷却并提示可显式指定备源领域降级。
 
 默认隐藏底层 4 个独立直连工具（`wind_search_tools`、`wind_call_tool`、`ifind_list_tools`、`ifind_call_tool`），防止模型绕过主源调度；如需同时放开直连工具，可在 `config/gateway.json` 中将 `"finance_expose_direct_tools"` 设为 `true`。
 
@@ -54,7 +54,7 @@ python mcp_gateway --config <项目目录>/config/gateway.json
 python -m unittest discover -s tests
 ```
 
-当前测试套件共 97 项。
+当前测试套件共 102 项。
 
 可选运行诊断探活脚本检查 Hermes Desktop 挂载状态（优先自动探测 `MCPHub-lite`，向后兼容 `MCPHub`）：
 
@@ -64,6 +64,12 @@ bash scripts/probe_mcphub.sh [<profile>] [<server_name>]
 
 ## 最近更新
 
+- **Wind 4.0（`wind-mcp-skill`）请求规范适配**：
+  - `mcp_gateway/wind.py`：解析并归一化工具发现表格（提取结构化 `tools` 清单并去除重复膨胀载荷），缓存工具 `inputSchema` 并在执行前执行类型、必填与枚举预校验；收敛配额关键词（避免将普通业务提示误判为全源配额耗尽）；`PERMISSION_DENIED` 不触发全源冷却；`HTTP 400` 标记为不可重试并保留状态码；脱敏提取上游 `TOOL_ERROR` 详情（截断上限 1,200 字符）以便调用方按建议修正参数重试（如不确定 `windCode` 时先调用 `securities_entities_lookup`）。
+  - `mcp_gateway/finance_router.py`：`finance_discover` 默认 `top_k` 调整为 `5` 并返回归一化 `tools`；非源不可用错误（如参数校验失败）直接抛回调用方而不误切至 iFinD 默认 `stock` 域；`finance_execute` 单工具权限不足时保留原错并提示备源查询方式；更新工具描述与参数约束提示。
+  - `mcp_gateway/server.py`：放宽已脱敏 `SearchError` 的日志（1,000 字符）与错误响应（1,500 字符）截断长度，避免 Wind 修正建议被截断。
+  - `tests/test_wind.py`：新增 4 项测试覆盖表格归一化与 Schema 预校验、`TOOL_ERROR` 业务词不误冷却、`PERMISSION_DENIED` 不触发全源冷却及 `HTTP 400` 非重试行为（全套共 102 项通过）。
+- **管理控制台编码与 iFinD 400 会话重试修复**：`mcp_gateway/console.py` 子进程连通性测试显式指定 UTF-8 解码，修复 Windows `gbk` 环境下的 `UnicodeDecodeError`；`mcp_gateway/ifind.py` 为 `HTTP 400` 增加脱敏错误摘要日志与一次会话重建重试。
 - **统一金融主备路由与自动递补**：新增 `mcp_gateway/finance_router.py`，对外统一暴露 `finance_discover` 与 `finance_execute`（默认隐藏底层 4 个独立工具，可通过 `config/gateway.json` 的 `finance_expose_direct_tools` 开启）；默认以 Wind（`priority: 10`）为主力数据源、iFinD（`priority: 20`）为备份数据源，Wind 额度满或冷却时自动递补 iFinD，无需重命名各源底层数据接口，且改 `priority` 即可切换主源；同步对齐 Wind 与 iFinD 对 HTTP `402`/`429`/`432`、配额类 `403` 及 JSON-RPC 配额错误的持久化冷却识别与容错路由。
 - **精简检索链路**：移除 Bocha 与 Jina 网页搜索/提取适配器及相应密钥配置，聚焦 `Exa` → `AnySearch` → `Tavily` 三路高可用检索梯度。
 - **兼容 `MCPHub-lite` 探活**：更新 `scripts/probe_mcphub.sh` 与 `mcphub-probe/SKILL.md`，支持自动识别 `MCPHub-lite` / `MCPHub` 节点、可选指定服务名及常见 Hermes 配置目录探测。

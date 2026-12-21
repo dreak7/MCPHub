@@ -215,8 +215,9 @@ class McpServer:
             return self._result(request_id, {"content": [{"type": "text", "text": encoded}], "structuredContent": payload, "isError": False})
         except SearchError as exc:
             # SearchError messages are deliberately sanitized by the gateway.
-            self.logger.warning("Gateway request failed: %s", str(exc)[:300])
-            err_payload = {"error": "Tool request failed", "code": -1, "message": str(exc)[:300], "isError": True}
+            err_msg = str(exc)
+            self.logger.warning("Gateway request failed: %s", err_msg[:1000])
+            err_payload = {"error": "Tool request failed", "code": -1, "message": err_msg[:1500], "isError": True}
             err_encoded = json.dumps(err_payload, ensure_ascii=False)
             return self._result(request_id, {"content": [{"type": "text", "text": err_encoded}], "structuredContent": err_payload, "isError": True})
         except Exception as exc:
