@@ -130,6 +130,13 @@ def _is_quota_text(text: str) -> bool:
     return any(h in lowered for h in _QUOTA_HINTS)
 
 
+def _is_pure_quota_exhaustion(text: str) -> bool:
+    """Distinguish true quota/balance exhaustion from transient rate limiting on HTTP 429."""
+    lowered = text.lower()
+    transient_only = {"rate limit", "too many requests", "frequency limit", "限流"}
+    return any(h in lowered for h in _QUOTA_HINTS if h not in transient_only)
+
+
 def _extract_error_detail(obj: Any, *, api_key: str = "") -> tuple[str, str]:
     """Extract (code, human_readable_message) from Wind error or MCP isError result."""
     code = ""
@@ -174,7 +181,6 @@ def _extract_error_detail(obj: Any, *, api_key: str = "") -> tuple[str, str]:
     elif isinstance(obj, str) and obj.strip():
         parts.append(obj.strip())
 
-    # 去重拼接
     deduped: list[str] = []
     for p in parts:
         if p and p not in deduped:
@@ -258,7 +264,6 @@ def _extract_tools_from_table_obj(obj: Any) -> list[dict[str, Any]]:
                     extracted = _extract_tools_from_table_obj(nested)
                     if extracted:
                         return extracted
-            # 单条工具对象兜底
             single = _normalize_discovered_tool(obj)
             return [single] if single else []
     elif isinstance(obj, list):
@@ -305,7 +310,6 @@ def _dedupe_wind_result(result: dict[str, Any]) -> dict[str, Any]:
     sc = out.get("structuredContent")
     content = out.get("content")
 
-    # 场景 1: structuredContent 与 content 同时存在，剔除与 structuredContent 完全等价的转义 JSON 文本副本
     if sc is not None and isinstance(content, list):
         kept_content: list[Any] = []
         for item in content:
@@ -317,7 +321,6 @@ def _dedupe_wind_result(result: dict[str, Any]) -> dict[str, Any]:
         out["content"] = kept_content
         return out
 
-    # 场景 2: 无 structuredContent，但 content 仅为单条结构化 JSON 宽表字符串 -> 提升为无转义 structuredContent，避免后续双重转义膨胀
     if sc is None and isinstance(content, list) and len(content) == 1:
         item = content[0]
         if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
@@ -455,54 +458,6 @@ def _validate_against_discovered_schema(
                 status=400,
             )
 
-    # 2. 未知/拼写错配参数检查（如 windcode vs windCode、wind_codes vs windCodes）
-    if properties and schema.get("additionalProperties") is not True:
-        norm_map = {re.sub(r"[^a-z0-9]", "", k.lower()): k for k in properties.keys()}
-        unknown_msgs: list[str] = []
-        for arg_key in tool_arguments.keys():
-            if arg_key not in properties:
-                norm_key = re.sub(r"[^a-z0-9]", "", arg_key.lower())
-                suggestion = norm_map.get(norm_key)
-                if suggestion:
-                    unknown_msgs.append(f"'{arg_key}' (did you mean '{suggestion}'?)")
-                else:
-                    unknown_msgs.append(f"'{arg_key}'")
-        if unknown_msgs:
-            valid_keys = ", ".join(sorted(properties.keys()))
-            raise _make_error(
-                f"Unknown parameter(s) for Wind tool '{tool_name}': {', '.join(unknown_msgs)}. "
-                f"Allowed parameters: [{valid_keys}].",
-                retryable=False,
-                status=400,
-            )
-
-    # 3. 字段类型与枚举校验（严格对齐 Wind 规范：数组保留数组，数字字符串保留引号，enum 原样匹配）
-    for arg_key, arg_val in tool_arguments.items():
-        prop_def = properties.get(arg_key)
-        if not isinstance(prop_def, dict) or arg_val is None:
-            continue
-        allowed_types = _normalize_schema_type(prop_def.get("type"))
-        if allowed_types and not _matches_canonical_type(arg_val, allowed_types):
-            expected_desc = prop_def.get("type")
-            extra_hint = ""
-            if "array" in allowed_types and isinstance(arg_val, (str, int, float)):
-                extra_hint = f" Wrap single value in a JSON array, e.g. [{arg_val!r}]."
-            elif "string" in allowed_types and isinstance(arg_val, (int, float)):
-                extra_hint = " Keep quotes around numeric strings."
-            raise _make_error(
-                f"Parameter '{arg_key}' for Wind tool '{tool_name}' expects type {expected_desc!r}, "
-                f"got {type(arg_val).__name__}.{extra_hint}",
-                retryable=False,
-                status=400,
-            )
-        enum_vals = prop_def.get("enum")
-        if isinstance(enum_vals, list) and enum_vals and arg_val not in enum_vals:
-            raise _make_error(
-                f"Parameter '{arg_key}' for Wind tool '{tool_name}' must be one of {enum_vals}, got {arg_val!r}.",
-                retryable=False,
-                status=400,
-            )
-
 
 def _parse_rpc_body(raw_bytes: bytes, content_type: str, expected_id: int | None) -> dict[str, Any]:
     """Parse either application/json or text/event-stream (SSE) JSON-RPC 2.0 responses."""
@@ -522,7 +477,6 @@ def _parse_rpc_body(raw_bytes: bytes, content_type: str, expected_id: int | None
             raise _make_error("Wind upstream JSON-RPC response id mismatch", retryable=False)
         return payload
 
-    # SSE response: collect all JSON payloads from `data:` lines and match expected_id.
     matched: dict[str, Any] | None = None
     last_obj: dict[str, Any] | None = None
     for block in re.split(r"\r?\n\r?\n", text):
@@ -576,6 +530,7 @@ class WindV3Gateway:
         self.call_timeout: float = max(1.0, float(cap_def.get("timeout_seconds", 180)))
         self.retry_on_call_timeout: int = max(0, min(2, int(cap_def.get("retry_on_call_timeout", 1))))
         self.quota_cooldown_seconds: float = max(0.0, float(cap_def.get("quota_cooldown_seconds", 86400)))
+        self.rate_limit_cooldown_seconds: float = max(0.0, float(cap_def.get("rate_limit_cooldown_seconds", 120)))
         self.allowed_hosts: set[str] = {
             str(h).strip().lower() for h in (cap_def.get("allowed_hosts") or ["mcp.wind.com.cn"]) if str(h).strip()
         }
@@ -697,19 +652,27 @@ class WindV3Gateway:
                     status=429,
                 )
 
-    def _trigger_cooldown(self, reason: str, api_key: str = "") -> None:
-        if self.quota_cooldown_seconds <= 0:
+    def _trigger_cooldown(
+        self,
+        reason: str,
+        api_key: str = "",
+        *,
+        seconds: float | None = None,
+        reason_type: str = "quota",
+    ) -> None:
+        duration = self.quota_cooldown_seconds if seconds is None else max(0.0, float(seconds))
+        if duration <= 0:
             return
         with self._cooldown_lock:
-            self._cooldown_until = time.time() + self.quota_cooldown_seconds
+            self._cooldown_until = time.time() + duration
         if self.cooldown_store is not None:
             setter = getattr(self.cooldown_store, "set", None)
             if callable(setter):
                 try:
                     setter(
                         self._provider_key,
-                        self.quota_cooldown_seconds,
-                        reason_type="quota",
+                        duration,
+                        reason_type=reason_type,
                         api_key=api_key,
                     )
                     return
@@ -721,10 +684,10 @@ class WindV3Gateway:
                 fn = getattr(self.cooldown_store, attr, None)
                 if callable(fn):
                     try:
-                        fn(self._provider_key, self.quota_cooldown_seconds, reason)
+                        fn(self._provider_key, duration, reason)
                     except TypeError:
                         try:
-                            fn(self._provider_key, self.quota_cooldown_seconds)
+                            fn(self._provider_key, duration)
                         except Exception:
                             pass
                     except Exception:
@@ -761,17 +724,28 @@ class WindV3Gateway:
                 raw_err = ""
             err_detail = _sanitize_error_text(raw_err, api_key=api_key, limit=600)
 
-            if status in (402, 429, 432):
-                self._trigger_cooldown(f"http_{status}", api_key=api_key)
+            if status in (402, 432):
+                self._trigger_cooldown(f"http_{status}", api_key=api_key, reason_type="quota")
                 suffix = f": {err_detail}" if err_detail else ""
                 raise _make_error(
-                    f"Wind upstream quota/rate limit reached (HTTP {status}){suffix}",
+                    f"Wind upstream quota exhausted (HTTP {status}){suffix}",
                     retryable=True,
                     status=status,
                 ) from exc
+            if status == 429:
+                is_quota = _is_pure_quota_exhaustion(raw_err)
+                cd = self.quota_cooldown_seconds if is_quota else self.rate_limit_cooldown_seconds
+                rtype = "quota" if is_quota else "rate_limit"
+                self._trigger_cooldown(f"http_429_{rtype}", api_key=api_key, seconds=cd, reason_type=rtype)
+                suffix = f": {err_detail}" if err_detail else ""
+                raise _make_error(
+                    f"Wind upstream rate limit reached (HTTP 429, cooldown {int(cd)}s){suffix}",
+                    retryable=True,
+                    status=429,
+                ) from exc
             if status == 403:
                 if _is_quota_text(raw_err):
-                    self._trigger_cooldown("http_403_quota", api_key=api_key)
+                    self._trigger_cooldown("http_403_quota", api_key=api_key, reason_type="quota")
                     raise _make_error(
                         "Wind upstream quota/rate limit reached (HTTP 403)",
                         retryable=True,
@@ -830,8 +804,11 @@ class WindV3Gateway:
     ) -> None:
         combined = f"{code} {detail}".lower()
         if _is_quota_text(combined):
-            self._trigger_cooldown(cooldown_tag, api_key=api_key)
-            msg = f"{prefix} quota exceeded: {detail}" if detail else f"{prefix} quota exceeded"
+            is_quota = _is_pure_quota_exhaustion(combined)
+            cd = self.quota_cooldown_seconds if is_quota else self.rate_limit_cooldown_seconds
+            rtype = "quota" if is_quota else "rate_limit"
+            self._trigger_cooldown(cooldown_tag, api_key=api_key, seconds=cd, reason_type=rtype)
+            msg = f"{prefix} quota/rate limit ({rtype}, cooldown {int(cd)}s): {detail}" if detail else f"{prefix} quota/rate limit ({rtype})"
             raise _make_error(msg, retryable=True, status=429)
 
         if any(h in combined for h in _AUTH_CODE_HINTS):
@@ -839,7 +816,6 @@ class WindV3Gateway:
             raise _make_error(msg, retryable=False, status=401)
 
         if any(h in combined for h in _PERMISSION_CODE_HINTS):
-            # 单工具无权限不应触发整源冷却，保留明确提示供 Agent 告知用户或改用备份源
             msg = f"{prefix} [PERMISSION_DENIED]: {detail}" if detail else f"{prefix} [PERMISSION_DENIED]"
             raise _make_error(msg, retryable=False, status=None)
 
@@ -853,7 +829,6 @@ class WindV3Gateway:
         self._check_cooldown(api_key=api_key)
         self._validate_endpoint_network(self.endpoint)
 
-        # Step 1: initialize
         init_id = self._next_id()
         init_payload = {
             "jsonrpc": "2.0",
@@ -890,7 +865,6 @@ class WindV3Gateway:
         if isinstance(negotiated_version, str) and negotiated_version.strip():
             session_headers["MCP-Protocol-Version"] = negotiated_version.strip()
 
-        # Step 2: notifications/initialized (JSON-RPC notification, no id)
         notify_payload = {
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
@@ -907,7 +881,6 @@ class WindV3Gateway:
         except TimeoutError as exc:
             raise _make_error("Wind initialized notification timed out", retryable=True) from exc
 
-        # Step 3: tools/call (with optional single retry on timeout, matching Wind v3 client)
         attempts = 1 + self.retry_on_call_timeout
         last_timeout: Exception | None = None
         call_resp: dict[str, Any] | None = None
@@ -938,6 +911,11 @@ class WindV3Gateway:
                 if attempt + 1 < attempts:
                     self.logger.warning("Wind tools/call timed out; retrying once")
                     continue
+            except SearchError as exc:
+                if "empty response" in str(exc).lower() and attempt + 1 < attempts:
+                    self.logger.warning("Wind tools/call returned empty response; retrying once")
+                    continue
+                raise
 
         if last_timeout is not None:
             raise _make_error("Wind tools/call timed out after retry", retryable=True) from last_timeout

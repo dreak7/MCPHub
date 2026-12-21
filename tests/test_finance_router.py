@@ -305,7 +305,7 @@ class FinanceRouterTests(unittest.TestCase):
         )
         discover_fn = built["finance_discover"][1]
         execute_fn = built["finance_execute"][1]
-        with self.assertRaisesRegex(SearchError, "Unknown iFinD domain"):
+        with self.assertRaisesRegex(SearchError, "Unknown finance domain"):
             discover_fn({"question": "查行情", "domain": "invalid_domain"})
         with self.assertRaisesRegex(SearchError, "non-empty string"):
             discover_fn({"question": "   "})

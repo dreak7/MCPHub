@@ -1,0 +1,37 @@
+{
+  "capabilities": {
+    "hithink_finance": {
+      "source_id": "hithink",
+      "display_name": "HiThink",
+      "provider_prefix": "hithink",
+      "mode": "remote_mcp",
+      "enabled": true,
+      "priority": 30,
+      "env_key": "HITHINK_FINANCE_API_KEY",
+      "auth_header": "X-api-key",
+      "auth_prefix": "",
+      "require_session_id": false,
+      "default_domain": "a-share",
+      "user_agent": "MCPHub-lite/3.0.0",
+      "init_timeout_seconds": 30,
+      "notify_timeout_seconds": 10,
+      "timeout_seconds": 60,
+      "rate_limit_cooldown_seconds": 120,
+      "quota_cooldown_seconds": 86400,
+      "allowed_hosts": [
+        "fuyao.aicubes.cn"
+      ],
+      "allowed_ports": [
+        443
+      ],
+      "domains": {
+        "a-share": "https://fuyao.aicubes.cn/mcp/a-share",
+        "a-share-index": "https://fuyao.aicubes.cn/mcp/a-share-index",
+        "meta": "https://fuyao.aicubes.cn/mcp/meta",
+        "fund": "https://fuyao.aicubes.cn/mcp/fund",
+        "futures": "https://fuyao.aicubes.cn/mcp/futures",
+        "options": "https://fuyao.aicubes.cn/mcp/options"
+      }
+    }
+  }
+}
