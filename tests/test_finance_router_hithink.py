@@ -72,6 +72,7 @@ def _ifind_cfg(priority: int = 20) -> dict:
             "stock": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-stock-mcp",
             "edb": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-edb-mcp",
             "fund": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-fund-mcp",
+            "future": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-future-mcp",
         },
     }
 
@@ -157,10 +158,11 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
         self.assertIn("a-share", discover_schema["inputSchema"]["properties"]["domain"]["enum"])
         self.assertIn("a-share-index", discover_schema["inputSchema"]["properties"]["domain"]["enum"])
         self.assertIn("edb", discover_schema["inputSchema"]["properties"]["domain"]["enum"])
+        self.assertIn("core-item", discover_schema["inputSchema"]["properties"]["source"]["description"])
 
     @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
     @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
-    def test_targeted_hithink_supplement_uses_x_api_key_and_stateless_mcp(self, mock_open, _mock_dns) -> None:
+    def test_targeted_hithink_supplement_consistent_fallback_flag(self, mock_open, _mock_dns) -> None:
         seen = []
 
         def fake_open(req, timeout=None):
@@ -180,7 +182,7 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
                     json.dumps({
                         "jsonrpc": "2.0",
                         "id": payload["id"],
-                        "result": {"tools": [{"name": "get_a_share_financials_income_statements", "description": "Full income statement"}]},
+                        "result": {"tools": [{"name": "get_a_share_financials_income_statements", "description": "Core income statement"}]},
                     }).encode()
                 )
             if method == "tools/call":
@@ -188,7 +190,7 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
                     json.dumps({
                         "jsonrpc": "2.0",
                         "id": payload["id"],
-                        "result": {"content": [{"type": "text", "text": '{"thscode":"300012.SZ","revenue":66.21}'}]},
+                        "result": {"content": [{"type": "text", "text": '{"thscode":"300012.SZ","operating_income":6621000000}'}]},
                     }).encode()
                 )
             raise AssertionError(method)
@@ -198,9 +200,11 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
         _, discover = tools["finance_discover"]
         _, execute = tools["finance_execute"]
 
-        disc = discover({"question": "华测检测全科目利润表", "source": "hithink", "domain": "a-share"})
+        # Wind is healthy; explicit source="hithink" must report fallback_used=False & routing_mode="supplemental" on BOTH discover and execute
+        disc = discover({"question": "华测检测多期利润表", "source": "hithink", "domain": "a-share"})
         self.assertEqual(disc["active_source"], "hithink")
         self.assertFalse(disc["fallback_used"])
+        self.assertEqual(disc["routing_mode"], "supplemental")
         self.assertEqual(disc["domain"], "a-share")
         self.assertEqual(disc["tools"][0]["name"], "get_a_share_financials_income_statements")
 
@@ -211,7 +215,8 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
         })
         self.assertEqual(exe["active_source"], "hithink")
         self.assertEqual(exe["domain"], "a-share")
-        self.assertTrue(exe["fallback_used"])
+        self.assertFalse(exe["fallback_used"])
+        self.assertEqual(exe["routing_mode"], "supplemental")
 
         for url, method, headers in seen:
             self.assertEqual(url, "https://fuyao.aicubes.cn/mcp/a-share")
@@ -222,7 +227,7 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
 
     @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
     @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
-    def test_domain_synonym_and_strict_domain_isolation(self, mock_open, _mock_dns) -> None:
+    def test_domain_synonyms_including_future_and_strict_isolation(self, mock_open, _mock_dns) -> None:
         urls_hit = []
 
         def fake_open(req, timeout=None):
@@ -233,18 +238,26 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
             if payload["method"] == "notifications/initialized":
                 return _FakeResponse(b"", status=202)
             return _FakeResponse(
-                b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_a_share_index_constituents_ths_stock_list"}]}}'
+                b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"demo_tool"}]}}'
             )
 
         mock_open.side_effect = fake_open
         tools = self._build_router()
         _, discover = tools["finance_discover"]
 
-        res = discover({"question": "同花顺概念成分股", "source": "hithink", "domain": "index"})
-        self.assertEqual(res["domain"], "a-share-index")
-        self.assertEqual(res["mapped_from_domain"], "index")
+        # index -> a-share-index
+        res_idx = discover({"question": "同花顺概念成分股", "source": "hithink", "domain": "index"})
+        self.assertEqual(res_idx["domain"], "a-share-index")
+        self.assertEqual(res_idx["mapped_from_domain"], "index")
         self.assertEqual(urls_hit[-1], "https://fuyao.aicubes.cn/mcp/a-share-index")
 
+        # future -> futures on HiThink
+        res_fut = discover({"question": "螺纹钢主力期货基差", "source": "hithink", "domain": "future"})
+        self.assertEqual(res_fut["domain"], "futures")
+        self.assertEqual(res_fut["mapped_from_domain"], "future")
+        self.assertEqual(urls_hit[-1], "https://fuyao.aicubes.cn/mcp/futures")
+
+        # edb rejected cleanly on HiThink
         with self.assertRaises(SearchError) as ctx:
             discover({"question": "中国GDP", "source": "hithink", "domain": "edb"})
         self.assertIn("source 'hithink'", str(ctx.exception))
@@ -252,7 +265,7 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
 
     @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
     @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
-    def test_three_tier_auto_failover_and_macro_domain_protection(self, mock_open, _mock_dns) -> None:
+    def test_three_tier_auto_failover_sets_fallback_true_on_both_discover_and_execute(self, mock_open, _mock_dns) -> None:
         self.cooldowns.set("wind_v3", 3600, reason_type="quota", api_key="wind-secret")
 
         def fake_open(req, timeout=None):
@@ -263,21 +276,32 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
                 return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}')
             if payload["method"] == "notifications/initialized":
                 return _FakeResponse(b"", status=202)
+            if payload["method"] == "tools/list":
+                return _FakeResponse(
+                    b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_a_share_prices_snapshot"}]}}'
+                )
             return _FakeResponse(
-                b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_a_share_prices_snapshot"}]}}'
+                b'{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"price\":1500}"}]}}'
             )
 
         mock_open.side_effect = fake_open
         tools = self._build_router()
         _, discover = tools["finance_discover"]
+        _, execute = tools["finance_execute"]
 
         res = discover({"question": "贵州茅台最新股价", "domain": "stock"})
         self.assertEqual(res["active_source"], "hithink")
         self.assertTrue(res["fallback_used"])
+        self.assertEqual(res["routing_mode"], "fallback")
         self.assertEqual(res["domain"], "a-share")
         self.assertEqual(res["mapped_from_domain"], "stock")
         self.assertEqual(len(res["provider_failures"]), 2)
 
+        exe = execute({"source": "hithink", "domain": "a-share", "tool_name": "get_a_share_prices_snapshot", "arguments": {}})
+        self.assertTrue(exe["fallback_used"])
+        self.assertEqual(exe["routing_mode"], "fallback")
+
+        # Macro EDB domain MUST NOT silently fall back to HiThink's a-share domain
         with self.assertRaises(SearchError) as ctx:
             discover({"question": "中国CPI同比", "domain": "edb"})
         self.assertIn("Unknown domain 'edb' for source 'hithink'", str(ctx.exception))

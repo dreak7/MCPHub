@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -10,7 +11,8 @@ from .ifind import IFindGateway, build_ifind_tools
 from .search import CooldownStore, SearchError
 from .wind import WindV3Gateway, build_wind_tools
 
-# 仅对语义完全等价的域做跨源映射（如 iFinD 的 stock <-> HiThink 的 a-share），绝不把宏观/债券/新闻强行映射到股票域
+# 仅对语义完全等价的域做跨源映射（如 stock <-> a-share、index <-> a-share-index、future <-> futures），
+# 绝不把宏观/债券/新闻等不支持的域强行映射到默认股票域
 _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "stock": ("a-share",),
     "a-share": ("stock",),
@@ -106,6 +108,8 @@ class FinanceRouterGateway:
         self.source_map: dict[str, FinanceSource] = {item.source_id: item for item in self.sources}
         self.logger = logger or logging.getLogger("mcp_gateway.finance_router")
         self.primary_source: str = self.sources[0].source_id if self.sources else ""
+        self._route_lock = threading.Lock()
+        self._last_route_fallback: dict[tuple[str, str], bool] = {}
 
     def _remote_mcp_domains(self) -> list[str]:
         domains: set[str] = set()
@@ -184,6 +188,31 @@ class FinanceRouterGateway:
                 return False
         return False
 
+    def _is_primary_unavailable(self, domain_arg: Any = None) -> bool:
+        """Check whether the primary source is genuinely unavailable (missing key or cooling down),
+        rather than simply not supporting a supplemental domain."""
+        if not self.sources:
+            return True
+        primary = self.sources[0]
+        if primary.mode == "remote_mcp_v3":
+            try:
+                api_key = primary.gateway._load_api_key()
+                primary.gateway._check_cooldown(api_key=api_key)
+                return False
+            except SearchError:
+                return True
+        if primary.mode == "remote_mcp":
+            try:
+                eff_domain = self._resolve_domain_for_source(domain_arg, primary)
+            except SearchError:
+                return False
+            try:
+                primary.gateway._check_domain_and_cooldown(eff_domain)
+                return False
+            except SearchError:
+                return True
+        return False
+
     def _pick_backup_source(self, failed_source_id: str, domain_arg: Any = None) -> str | None:
         for src in self.sources:
             if src.source_id != failed_source_id and self._is_source_ready(src, domain_arg):
@@ -245,16 +274,26 @@ class FinanceRouterGateway:
         failures: list[dict[str, str]] = []
         for src in candidate_sources:
             try:
+                is_fallback = (not explicit_source) and len(failures) > 0
+                routing_mode = (
+                    "fallback"
+                    if is_fallback
+                    else ("primary" if src.source_id == self.primary_source else "supplemental")
+                )
+
                 if src.mode == "remote_mcp_v3":
                     wind_args: dict[str, Any] = {"question": clean_question}
                     if top_k is not None:
                         wind_args["top_k"] = top_k
                     res = src.gateway.search_tools(wind_args)
                     discovered_tools = res.get("tools") or []
+                    with self._route_lock:
+                        self._last_route_fallback[(src.source_id, "")] = is_fallback
                     payload: dict[str, Any] = {
                         "active_source": src.source_id,
                         "primary_source": self.primary_source,
-                        "fallback_used": (not explicit_source) and len(failures) > 0,
+                        "fallback_used": is_fallback,
+                        "routing_mode": routing_mode,
                         "upstream_tool": res.get("upstream_tool", "market_search_tools"),
                         "tool_count": len(discovered_tools),
                         "tools": discovered_tools,
@@ -279,10 +318,13 @@ class FinanceRouterGateway:
 
                     res = src.gateway.list_tools({"domain": eff_domain, "refresh": refresh})
                     available_domains = sorted(src.gateway.domains.keys())
+                    with self._route_lock:
+                        self._last_route_fallback[(src.source_id, eff_domain)] = is_fallback
                     payload = {
                         "active_source": src.source_id,
                         "primary_source": self.primary_source,
-                        "fallback_used": (not explicit_source) and len(failures) > 0,
+                        "fallback_used": is_fallback,
+                        "routing_mode": routing_mode,
                         "domain": res["domain"],
                         "available_domains": available_domains,
                         "cached": res["cached"],
@@ -352,13 +394,30 @@ class FinanceRouterGateway:
         if target.mode == "remote_mcp":
             eff_domain = self._resolve_domain_for_source(raw_domain, target)
 
+        route_key = (target.source_id, eff_domain or "")
+        if target.source_id == self.primary_source:
+            is_fallback = False
+            routing_mode = "primary"
+        elif raw_source is None:
+            is_fallback = True
+            routing_mode = "fallback"
+        else:
+            with self._route_lock:
+                recorded = self._last_route_fallback.get(route_key)
+            if recorded is not None:
+                is_fallback = recorded
+            else:
+                is_fallback = self._is_primary_unavailable(raw_domain)
+            routing_mode = "fallback" if is_fallback else "supplemental"
+
         try:
             if target.mode == "remote_mcp_v3":
                 res = target.gateway.call_tool({"tool_name": clean_tool, "arguments": tool_args})
                 return {
                     "active_source": target.source_id,
                     "primary_source": self.primary_source,
-                    "fallback_used": target.source_id != self.primary_source,
+                    "fallback_used": is_fallback,
+                    "routing_mode": routing_mode,
                     "tool_name": clean_tool,
                     "result": res.get("result"),
                 }
@@ -370,7 +429,8 @@ class FinanceRouterGateway:
                 return {
                     "active_source": target.source_id,
                     "primary_source": self.primary_source,
-                    "fallback_used": target.source_id != self.primary_source,
+                    "fallback_used": is_fallback,
+                    "routing_mode": routing_mode,
                     "domain": res.get("domain", eff_domain),
                     "tool_name": res.get("tool_name", clean_tool),
                     "result": res.get("result"),
@@ -388,7 +448,7 @@ class FinanceRouterGateway:
                 ) from exc
             if backup_id and "PERMISSION_DENIED" in str(exc):
                 raise SearchError(
-                    f"{str(exc)[:600]} (Note: your API key is valid, only this Wind tool lacks permission; "
+                    f"{str(exc)[:600]} (Note: your API key is valid, only this {target.source_id} tool lacks permission; "
                     f"you may query backup source '{backup_id}' via finance_discover with source='{backup_id}' if needed.)",
                     retryable=False,
                     status=exc.status,
@@ -452,7 +512,8 @@ def build_finance_router_tools(
     if "hithink" in source_ids:
         source_hint_parts.append(
             "Pass source='hithink' to directly query HiThink Financial-API supplemental data "
-            "(full A-share 3-statement financials & batch endpoints, limit-up/down pools, dragon-tiger list, auction, hot list, THS concept/index constituents)."
+            "(core-item A-share 3-statement multi-period & batch endpoints up to 20 periods/10 tickers, "
+            "limit-up/down pools, dragon-tiger list, auction, hot list, THS concept/index constituents; not full CAS line items)."
         )
 
     discover_props: dict[str, Any] = {
