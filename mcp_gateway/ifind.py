@@ -1,7 +1,8 @@
-"""Stdlib-only Streamable HTTP MCP adapter for Hexin iFinD and compatible multi-domain finance MCP servers."""
+"""Stdlib-only Streamable HTTP MCP adapter for Hexin iFinD (v1.6.0 aligned) and compatible multi-domain finance MCP servers."""
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
@@ -45,7 +46,7 @@ _SECURE_OPENER = _build_secure_opener()
 _MAX_PROVIDER_RESPONSE_BYTES = 5 * 1024 * 1024
 _MAX_PARAM_DEPTH = 16
 _BLOCKED_PARAM_KEYS = frozenset({"__proto__", "prototype", "constructor"})
-_PLACEHOLDER_TOKENS = frozenset({"", "your ifind-mcp key", "your_ifind_mcp_token", "your_hithink_finance_api_key"})
+_PLACEHOLDER_TOKENS = frozenset({"", "your ifind-mcp key", "your_ifind_mcp_token", "your_hithink_finance_api_key", "your mcp key"})
 
 # 仅匹配明确的配额/限流语义，避免把普通业务词（如"分红次数"、"batch exceeded"）误判为全源配额耗尽
 _QUOTA_HINTS = (
@@ -228,6 +229,7 @@ class IFindGateway:
         self._req_ids: dict[str, int] = {}
         self._tool_cache: dict[str, list[dict[str, Any]]] = {}
         self._tool_names: dict[str, set[str]] = {}
+        self._last_token_hash: str = ""
 
     def _get_domain_lock(self, domain: str) -> threading.Lock:
         with self._lock:
@@ -250,7 +252,23 @@ class IFindGateway:
                 f"{self.env_key} is not configured in config/.env",
                 retryable=False,
             )
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+        with self._lock:
+            if self._last_token_hash and self._last_token_hash != token_hash:
+                # 密钥轮换或升级账号权益后，立即清空旧会话与工具目录缓存
+                self.logger.info("%s token changed; clearing cached sessions and tool schemas", self.display_name)
+                self._sessions.clear()
+                self._protocol_versions.clear()
+                self._tool_cache.clear()
+                self._tool_names.clear()
+            self._last_token_hash = token_hash
         return token
+
+    def find_cached_domain_for_tool(self, tool_name: str) -> str | None:
+        """Return the unique cached domain that exposes tool_name, if unambiguous."""
+        with self._lock:
+            matches = [dom for dom, names in self._tool_names.items() if tool_name in names]
+        return matches[0] if len(matches) == 1 else None
 
     def _validate_endpoint(self, domain: str, endpoint: str) -> None:
         if not isinstance(endpoint, str) or not endpoint.startswith("https://"):
@@ -573,9 +591,17 @@ class IFindGateway:
             err_obj = data["error"]
             err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
             raw_msg = str(err_obj.get("message", "") if isinstance(err_obj, dict) else err_obj)
-            self.logger.warning("%s tools/list returned JSON-RPC error (code=%s)", self.display_name, err_code)
+            detail = _sanitize_error_snippet(raw_msg, token=token, limit=300)
+            self.logger.warning(
+                "%s tools/list returned JSON-RPC error (domain=%s, code=%s): %s",
+                self.display_name,
+                domain,
+                err_code,
+                detail,
+            )
             self._apply_quota_cooldown_if_needed(domain, token, raw_msg)
             suffix = f" (code {err_code})" if isinstance(err_code, int) else ""
+            # 严格遵守对外脱敏约定：仅向外暴露错误码，详细脱敏文本仅留存本地 gateway.log
             raise SearchError(f"{self.display_name} tools/list failed{suffix}", retryable=False)
 
         tools = data.get("result", {}).get("tools") if isinstance(data, dict) else None
@@ -629,7 +655,15 @@ class IFindGateway:
             err_obj = data["error"]
             err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
             raw_msg = str(err_obj.get("message", "") if isinstance(err_obj, dict) else err_obj)
-            self.logger.warning("%s tool '%s' returned JSON-RPC error (code=%s)", self.display_name, tool_name, err_code)
+            detail = _sanitize_error_snippet(raw_msg, token=token, limit=300)
+            self.logger.warning(
+                "%s tool '%s' returned JSON-RPC error (domain=%s, code=%s): %s",
+                self.display_name,
+                tool_name,
+                domain,
+                err_code,
+                detail,
+            )
             self._apply_quota_cooldown_if_needed(domain, token, raw_msg)
             suffix = f" (code {err_code})" if isinstance(err_code, int) else ""
             raise SearchError(f"{self.display_name} tool '{tool_name}' failed{suffix}", retryable=False, status=400)
@@ -637,6 +671,13 @@ class IFindGateway:
         result = data.get("result", data) if isinstance(data, dict) else data
         if isinstance(result, dict) and result.get("isError") is True:
             raw_text = json.dumps(result.get("content", ""), ensure_ascii=False)
+            self.logger.warning(
+                "%s tool '%s' returned isError=true (domain=%s): %s",
+                self.display_name,
+                tool_name,
+                domain,
+                _sanitize_error_snippet(raw_text, token=token, limit=300),
+            )
             self._apply_quota_cooldown_if_needed(domain, token, raw_text)
         return {
             "domain": domain,

@@ -1,8 +1,9 @@
-"""Config-driven unified financial MCP router with automatic primary/backup failover and targeted supplemental routing."""
+"""Config-driven unified financial MCP router with automatic primary/backup failover, intent domain routing, and targeted supplemental routing."""
 
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -20,6 +21,122 @@ _DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "a-share-index": ("index",),
     "future": ("futures",),
     "futures": ("future",),
+}
+
+# 当调用方省略 domain（例如从 Wind 降级至多域 remote_mcp 源）时，按问句意图精准分域，避免一律落入 stock
+_INTENT_DOMAIN_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], re.Pattern[str] | None], ...] = (
+    # 1. 账号权益/帮助
+    (
+        ("help",),
+        re.compile(r"(账号权益|用量余额|剩余额度|产品权限|使用指南|账户权益|调用额度)", re.IGNORECASE),
+        None,
+    ),
+    # 2. 自选股
+    (
+        ("selfstock",),
+        re.compile(r"(自选股|自选证券|自选清单|watchlist)", re.IGNORECASE),
+        None,
+    ),
+    # 3. 法律信息（司法案例/法条）
+    (
+        ("law",),
+        re.compile(r"(裁判文书|司法案例|法条|法律法规|司法解释|民法典|公司法|案号|法律纠纷)", re.IGNORECASE),
+        None,
+    ),
+    # 4. 工商企业（快查）
+    (
+        ("enterprise",),
+        re.compile(
+            r"(工商信息|工商企业|企业工商|企查|快查|被执行人|失信被执行|限制高消费|行政处罚|经营异常|"
+            r"最终受益人|股权穿透|对外投资|招投标|软件著作权|高新技术企业|专精特新|企业筛选)",
+            re.IGNORECASE,
+        ),
+        None,
+    ),
+    # 5. 市场统计报表 / 证券深度资料 / 市场判断（先于泛债券/宏观）
+    (
+        ("market",),
+        re.compile(r"(市场统计报表|专题统计|预置报表|沪深京三市总市值|证券深度资料|证券市场类别判断|市场类别判断)", re.IGNORECASE),
+        None,
+    ),
+    # 6. 宏观经济与国债收益率曲线 / 基准利率（优先于个券 bond，确保 10 年期国债收益率落入 edb）
+    (
+        ("edb",),
+        re.compile(
+            r"(宏观经济|宏观数据|宏观指标|行业经济指标|(?<![a-z])edb(?![a-z])|"
+            r"国债到期收益率|国债收益率|国债利率|十年期国债|10年期国债|10年国债|无风险利率|收益率曲线|"
+            r"(?<![a-z])gdp(?![a-z])|(?<![a-z])cpi(?![a-z])|(?<![a-z])ppi(?![a-z])|(?<![a-z])pmi(?![a-z])|"
+            r"(?<![a-z])lpr(?![a-z])|(?<![a-z])shibor(?![a-z])|(?<![a-z])dr007(?![a-z])|(?<![a-z])mlf(?![a-z])|"
+            r"(?<![a-z])m1(?![a-z])|(?<![a-z])m2(?![a-z])|社融|社会融资|货币供应|逆回购|失业率|社零|"
+            r"社会消费品零售|固定资产投资|工业增加值|外汇储备|进出口总额|利率曲线)",
+            re.IGNORECASE,
+        ),
+        None,
+    ),
+    # 7. 期货 / 期权
+    (
+        ("options", "future", "futures"),
+        re.compile(r"(期权|看涨期权|看跌期权|行权价|隐含波动率)", re.IGNORECASE),
+        None,
+    ),
+    (
+        ("future", "futures"),
+        re.compile(r"(期货|主力合约|主力连续|基差率|升贴水|仓单|多空持仓|股指期货|国债期货|商品期货)", re.IGNORECASE),
+        None,
+    ),
+    # 8. 债券（个券行情/转债/信用债/久期）
+    (
+        ("bond",),
+        re.compile(r"(可转债|信用债|城投债|企业债|公司债|地方债|转股价格|转换比例|债券|国债\d+|久期|凸性|债市)", re.IGNORECASE),
+        None,
+    ),
+    # 9. 港美股（排除“港股通”）
+    (
+        ("global_stock",),
+        re.compile(r"(港股|美股|纳斯达克|纽交所|港交所|中概股|海外股票|(?<![a-z])nasdaq(?![a-z])|(?<![a-z])nyse(?![a-z]))", re.IGNORECASE),
+        re.compile(r"港股通"),
+    ),
+    # 10. 新闻与公告原文段落检索
+    (
+        ("news",),
+        re.compile(r"(财经新闻|新闻资讯|资讯检索|热点事件|上市公司公告|公告检索|公告原文|公告段落|快讯|舆情)", re.IGNORECASE),
+        None,
+    ),
+    # 11. 指数与行业/概念板块
+    (
+        ("index", "a-share-index"),
+        re.compile(
+            r"(概念指数|概念成分股|板块成分股|同花顺概念|行业板块|申万行业|指数行情|板块行情|指数成分股|"
+            r"沪深300|中证500|中证1000|中证2000|上证指数|深证成指|创业板指|科创50|北证50)",
+            re.IGNORECASE,
+        ),
+        None,
+    ),
+    # 12. 公募基金 / ETF（排除股东类“养老保险基金/社保基金/大基金”）
+    (
+        ("fund",),
+        re.compile(r"(公募基金|基金净值|基金经理|基金持仓|基金收益|基金份额|选基|(?<![a-z])etf(?![a-z])|(?<![a-z])lof(?![a-z])|基金)", re.IGNORECASE),
+        re.compile(r"(前十大股东|股东|持股|养老保险基金|社保基金|国家大基金|产业基金|私募基金投资)"),
+    ),
+)
+
+_IFIND_DOMAIN_HINTS: dict[str, str] = {
+    "edb": (
+        " For iFinD 'edb' macro/rates (e.g., 10Y CGB yield, GDP/CPI/LPR), "
+        "call search_edb first to confirm exact indicator names, then call get_edb_data."
+    ),
+    "enterprise": (
+        " For iFinD 'enterprise', call kuaicha_tool_discover with a short Chinese capability description first, "
+        "then call kuaicha_tool_call with params_to_tool serialized as a JSON string."
+    ),
+    "help": (
+        " For iFinD 'help', call get_help_info with mode='search' then mode='call' "
+        "(note: free trial accounts cannot query personal quota/entitlements via MCP)."
+    ),
+    "bond": (
+        " For iFinD 'bond', use bond_* tools for individual bonds (bond_highfreq_quotes excludes interbank/broker data); "
+        "for CGB yield curves or macro rates use domain='edb' or domain='market' (market_statistics with market='债券')."
+    ),
 }
 
 
@@ -84,6 +201,31 @@ def _is_source_unavailability_error(exc: SearchError) -> bool:
     )
 
 
+def _match_intent_candidates(question: str) -> tuple[str, ...] | None:
+    """Return the first matching candidate domain tuple for a natural-language question."""
+    if not question:
+        return None
+    for candidate_domains, include_re, exclude_re in _INTENT_DOMAIN_RULES:
+        if include_re.search(question):
+            if exclude_re is not None and exclude_re.search(question):
+                continue
+            return candidate_domains
+    return None
+
+
+def _pick_domain_from_candidates(
+    candidate_domains: tuple[str, ...],
+    available_domains: dict[str, str] | set[str],
+) -> str | None:
+    for dom in candidate_domains:
+        if dom in available_domains:
+            return dom
+        for alt in _DOMAIN_SYNONYMS.get(dom, ()):
+            if alt in available_domains:
+                return alt
+    return None
+
+
 @dataclass(frozen=True)
 class FinanceSource:
     """Single configured remote finance source bound to its priority and gateway."""
@@ -128,26 +270,57 @@ class FinanceRouterGateway:
                 out[src.source_id] = sorted(src.gateway.domains.keys())
         return out
 
-    def _resolve_domain_for_source(self, domain_arg: Any, src: FinanceSource) -> str:
+    def _resolve_domain_for_source(
+        self,
+        domain_arg: Any,
+        src: FinanceSource,
+        *,
+        question: str = "",
+        tool_name: str = "",
+    ) -> tuple[str, bool]:
+        """Resolve effective domain and return (domain, was_inferred)."""
         valid_domains = sorted(src.gateway.domains.keys())
         if domain_arg is None:
+            if question:
+                intent_candidates = _match_intent_candidates(question)
+                if intent_candidates:
+                    inferred = _pick_domain_from_candidates(intent_candidates, src.gateway.domains)
+                    if inferred:
+                        return inferred, True
+                    # 如果系统中存在支持该意图域的其他源（例如 iFinD 支持 edb/bond/global_stock），
+                    # 则不要把该问句静默错派到不支持此域的备源（例如 HiThink 的 a-share）
+                    all_configured = set(self._remote_mcp_domains())
+                    if _pick_domain_from_candidates(intent_candidates, all_configured) is not None:
+                        available = ", ".join(valid_domains)
+                        wanted = "/".join(intent_candidates)
+                        raise SearchError(
+                            f"Source '{src.source_id}' does not support inferred domain '{wanted}'. Available: {available}",
+                            retryable=False,
+                            status=400,
+                        )
+            if tool_name:
+                finder = getattr(src.gateway, "find_cached_domain_for_tool", None)
+                if callable(finder):
+                    cached_dom = finder(tool_name)
+                    if cached_dom and cached_dom in src.gateway.domains:
+                        return cached_dom, False
             if src.default_domain and src.default_domain in src.gateway.domains:
-                return src.default_domain
+                return src.default_domain, False
             if "stock" in src.gateway.domains:
-                return "stock"
+                return "stock", False
             if "a-share" in src.gateway.domains:
-                return "a-share"
+                return "a-share", False
             if valid_domains:
-                return valid_domains[0]
+                return valid_domains[0], False
             raise SearchError(f"No domains are configured for source '{src.source_id}'", retryable=False)
         if not isinstance(domain_arg, str) or not domain_arg.strip():
             raise SearchError("domain must be a non-empty string", retryable=False)
         clean = domain_arg.strip()
         if clean in src.gateway.domains:
-            return clean
+            return clean, False
         for alt in _DOMAIN_SYNONYMS.get(clean, ()):
             if alt in src.gateway.domains:
-                return alt
+                return alt, False
         available = ", ".join(valid_domains)
         raise SearchError(
             f"Unknown domain '{clean}' for source '{src.source_id}'. Available: {available}",
@@ -181,7 +354,7 @@ class FinanceRouterGateway:
                 return False
         if src.mode == "remote_mcp":
             try:
-                eff_domain = self._resolve_domain_for_source(domain_arg, src)
+                eff_domain, _ = self._resolve_domain_for_source(domain_arg, src)
                 src.gateway._check_domain_and_cooldown(eff_domain)
                 return True
             except SearchError:
@@ -203,7 +376,7 @@ class FinanceRouterGateway:
                 return True
         if primary.mode == "remote_mcp":
             try:
-                eff_domain = self._resolve_domain_for_source(domain_arg, primary)
+                eff_domain, _ = self._resolve_domain_for_source(domain_arg, primary)
             except SearchError:
                 return False
             try:
@@ -309,7 +482,9 @@ class FinanceRouterGateway:
                         payload["result"] = res.get("result")
                 elif src.mode == "remote_mcp":
                     try:
-                        eff_domain = self._resolve_domain_for_source(raw_domain, src)
+                        eff_domain, was_inferred = self._resolve_domain_for_source(
+                            raw_domain, src, question=clean_question
+                        )
                     except SearchError as domain_exc:
                         if explicit_source:
                             raise
@@ -320,6 +495,8 @@ class FinanceRouterGateway:
                     available_domains = sorted(src.gateway.domains.keys())
                     with self._route_lock:
                         self._last_route_fallback[(src.source_id, eff_domain)] = is_fallback
+
+                    extra_hint = _IFIND_DOMAIN_HINTS.get(eff_domain, "") if src.source_id == "ifind" else ""
                     payload = {
                         "active_source": src.source_id,
                         "primary_source": self.primary_source,
@@ -333,11 +510,14 @@ class FinanceRouterGateway:
                         "provider_failures": failures,
                         "usage_hint": (
                             f"Call finance_execute with source='{src.source_id}', domain='{res['domain']}', "
-                            "tool_name, and arguments matching the discovered tool schema. "
+                            "tool_name, and arguments matching the discovered tool schema."
+                            f"{extra_hint} "
                             f"For other domains of '{src.source_id}' ({', '.join(available_domains)}), "
                             f"call finance_discover with source='{src.source_id}' and that domain."
                         ),
                     }
+                    if was_inferred:
+                        payload["inferred_domain"] = eff_domain
                     if isinstance(raw_domain, str) and raw_domain.strip() and raw_domain.strip() != eff_domain:
                         payload["mapped_from_domain"] = raw_domain.strip()
                 else:
@@ -392,7 +572,7 @@ class FinanceRouterGateway:
         target = self.source_map[target_id]
         eff_domain: str | None = None
         if target.mode == "remote_mcp":
-            eff_domain = self._resolve_domain_for_source(raw_domain, target)
+            eff_domain, _ = self._resolve_domain_for_source(raw_domain, target, tool_name=clean_tool)
 
         route_key = (target.source_id, eff_domain or "")
         if target.source_id == self.primary_source:
@@ -509,6 +689,10 @@ def build_finance_router_tools(
     )
 
     source_hint_parts = [f"Omit for automatic priority routing ({priority_chain})."]
+    if "ifind" in source_ids:
+        source_hint_parts.append(
+            "Pass source='ifind' with domain (e.g., 'edb' for macro/10Y CGB yield, 'market' for topic reports, 'bond', 'global_stock', 'enterprise', 'law') to query iFinD directly."
+        )
     if "hithink" in source_ids:
         source_hint_parts.append(
             "Pass source='hithink' to directly query HiThink Financial-API supplemental data "
@@ -521,8 +705,8 @@ def build_finance_router_tools(
             "type": "string",
             "description": (
                 "Single-category natural language description of the financial data needed "
-                "(e.g., '贵州茅台最新实时股价' or '华测检测利润表'). "
-                "Split different data categories (quotes, financials, holders, announcements) into separate calls."
+                "(e.g., '贵州茅台最新实时股价' or '10年期国债收益率' or '华测检测利润表'). "
+                "Split different data categories (quotes, financials, macro, holders, announcements) into separate calls."
             ),
         },
         "source": {
@@ -544,7 +728,8 @@ def build_finance_router_tools(
             "enum": all_domains,
             "description": (
                 f"Optional data domain for multi-domain sources ({domain_breakdown}). "
-                "Defaults to each source's default domain (e.g., 'stock' for ifind, 'a-share' for hithink)."
+                "When omitted on fallback, the router infers the domain from question intent (e.g., macro/CGB yields -> 'edb') "
+                "or falls back to each source's default domain ('stock' for ifind, 'a-share' for hithink)."
             ),
         }
         discover_props["refresh"] = {
@@ -557,7 +742,8 @@ def build_finance_router_tools(
         "name": "finance_discover",
         "description": (
             f"Discover financial data tools and parameter schemas with automatic priority routing ({priority_chain}) or targeted supplemental source selection. "
-            f"When source is omitted, uses primary source [{source_ids[0]}] first and automatically falls back to backup sources if primary is unavailable or cooling down. "
+            f"When source is omitted, uses primary source [{source_ids[0]}] first and automatically falls back to backup sources if primary is unavailable or cooling down "
+            "(automatically inferring domain such as 'edb' for macro/CGB yields when domain is omitted). "
             "For Wind, query one data category per call (e.g., quotes vs financials separately; multiple symbols of the same category only need one call). "
             "Call this before finance_execute to get active_source, exact tool_name, and inputSchema."
         ),
@@ -591,7 +777,7 @@ def build_finance_router_tools(
             "enum": all_domains,
             "description": (
                 f"Data domain when source is a multi-domain MCP provider ({domain_breakdown}). "
-                "Defaults to 'stock' for ifind and 'a-share' for hithink."
+                "Defaults to the cached domain for tool_name, or 'stock' for ifind and 'a-share' for hithink."
             ),
         }
 

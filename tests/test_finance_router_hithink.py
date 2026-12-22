@@ -1,4 +1,4 @@
-"""Unit tests for three-source finance routing (Wind + iFinD + HiThink Financial-API)."""
+"""Unit tests for three-source finance routing (Wind + iFinD v1.6.0 + HiThink Financial-API)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from unittest import mock
 from urllib.error import HTTPError
 
 from mcp_gateway.finance_router import build_finance_router_tools
+from mcp_gateway.ifind import IFindGateway
 from mcp_gateway.search import CooldownStore, SearchError
 
 
@@ -70,9 +71,18 @@ def _ifind_cfg(priority: int = 20) -> dict:
         "allowed_ports": [443, 8643],
         "domains": {
             "stock": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-stock-mcp",
-            "edb": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-edb-mcp",
             "fund": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-fund-mcp",
-            "future": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-future-mcp",
+            "edb": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-edb-mcp",
+            "news": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-news-mcp",
+            "bond": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-bond-mcp",
+            "global_stock": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-global-stock-mcp",
+            "index": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-index-mcp",
+            "future": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-futures-mcp",
+            "enterprise": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/kuaicha-enterprise-mcp",
+            "law": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-law-mcp",
+            "market": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-mcp",
+            "selfstock": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-selfstock-mcp",
+            "help": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-help-mcp",
         },
     }
 
@@ -200,7 +210,6 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
         _, discover = tools["finance_discover"]
         _, execute = tools["finance_execute"]
 
-        # Wind is healthy; explicit source="hithink" must report fallback_used=False & routing_mode="supplemental" on BOTH discover and execute
         disc = discover({"question": "华测检测多期利润表", "source": "hithink", "domain": "a-share"})
         self.assertEqual(disc["active_source"], "hithink")
         self.assertFalse(disc["fallback_used"])
@@ -227,6 +236,136 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
 
     @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
     @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_wind_failover_to_ifind_infers_edb_and_executes_without_explicit_domain(self, mock_open, _mock_dns) -> None:
+        """When Wind cools down and domain is omitted, 10Y CGB yield / macro questions must route to iFinD edb, not stock."""
+        self.cooldowns.set("wind_v3", 3600, reason_type="quota", api_key="wind-secret")
+        urls_hit = []
+
+        def fake_open(req, timeout=None):
+            urls_hit.append(req.full_url)
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                return _FakeResponse(
+                    b'{"jsonrpc":"2.0","id":1,"result":{}}',
+                    headers={"Content-Type": "application/json", "Mcp-Session-Id": "sess-edb"},
+                )
+            if method == "notifications/initialized":
+                return _FakeResponse(b"", status=202)
+            if method == "tools/list":
+                return _FakeResponse(
+                    json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {"tools": [{"name": "search_edb"}, {"name": "get_edb_data"}]},
+                    }).encode()
+                )
+            if method == "tools/call":
+                return _FakeResponse(
+                    json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {"content": [{"type": "text", "text": "2026-12-22 1.5207"}]},
+                    }).encode()
+                )
+            raise AssertionError(method)
+
+        mock_open.side_effect = fake_open
+        tools = self._build_router()
+        _, discover = tools["finance_discover"]
+        _, execute = tools["finance_execute"]
+
+        disc = discover({"question": "查询中国10年期国债收益率近1个月数据"})
+        self.assertEqual(disc["active_source"], "ifind")
+        self.assertTrue(disc["fallback_used"])
+        self.assertEqual(disc["routing_mode"], "fallback")
+        self.assertEqual(disc["domain"], "edb")
+        self.assertEqual(disc["inferred_domain"], "edb")
+        self.assertIn("search_edb", disc["usage_hint"])
+        self.assertTrue(urls_hit[-1].endswith("/hexin-ifind-ds-edb-mcp"))
+
+        # Even if caller omits domain in finance_execute, cached tool_name uniquely resolves to edb
+        exe = execute({
+            "source": "ifind",
+            "tool_name": "get_edb_data",
+            "arguments": {"query": "中债国债到期收益率 10年"},
+        })
+        self.assertEqual(exe["domain"], "edb")
+        self.assertTrue(exe["fallback_used"])
+        self.assertEqual(exe["routing_mode"], "fallback")
+
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_intent_inference_avoids_stock_shareholder_fund_collision(self, mock_open, _mock_dns) -> None:
+        """Stock shareholder queries mentioning 养老保险基金/社保基金 must stay on stock, not misroute to fund."""
+        self.cooldowns.set("wind_v3", 3600, reason_type="quota", api_key="wind-secret")
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            if payload["method"] == "initialize":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}', headers={"Mcp-Session-Id": "s1"})
+            if payload["method"] == "notifications/initialized":
+                return _FakeResponse(b"", status=202)
+            return _FakeResponse(b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_stock_shareholders"}]}}')
+
+        mock_open.side_effect = fake_open
+        tools = self._build_router()
+        _, discover = tools["finance_discover"]
+
+        res = discover({"question": "鱼跃医疗前十大股东中基本养老保险基金持股变化"})
+        self.assertEqual(res["active_source"], "ifind")
+        self.assertEqual(res["domain"], "stock")
+        self.assertNotIn("inferred_domain", res)
+
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_ifind_token_rotation_clears_cached_sessions_and_tools(self, mock_open, _mock_dns) -> None:
+        init_count = {"n": 0}
+        list_count = {"n": 0}
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                init_count["n"] += 1
+                return _FakeResponse(
+                    b'{"jsonrpc":"2.0","id":1,"result":{}}',
+                    headers={"Mcp-Session-Id": f"sess-{init_count['n']}"},
+                )
+            if method == "notifications/initialized":
+                return _FakeResponse(b"", status=202)
+            if method == "tools/list":
+                list_count["n"] += 1
+                return _FakeResponse(
+                    json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {"tools": [{"name": f"tool_v{list_count['n']}"}]},
+                    }).encode()
+                )
+            raise AssertionError(method)
+
+        mock_open.side_effect = fake_open
+        gw = IFindGateway(_ifind_cfg(20), self.cooldowns)
+
+        r1 = gw.list_tools({"domain": "stock"})
+        self.assertFalse(r1["cached"])
+        self.assertEqual(r1["tools"][0]["name"], "tool_v1")
+
+        # Same token hits cache
+        r2 = gw.list_tools({"domain": "stock"})
+        self.assertTrue(r2["cached"])
+        self.assertEqual(list_count["n"], 1)
+
+        # Rotating token clears both session and tool cache automatically
+        os.environ["IFIND_MCP_TOKEN"] = "ifind-rotated-paid-token"
+        r3 = gw.list_tools({"domain": "stock"})
+        self.assertFalse(r3["cached"])
+        self.assertEqual(r3["tools"][0]["name"], "tool_v2")
+        self.assertEqual(init_count["n"], 2)
+
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
     def test_domain_synonyms_including_future_and_strict_isolation(self, mock_open, _mock_dns) -> None:
         urls_hit = []
 
@@ -245,19 +384,16 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
         tools = self._build_router()
         _, discover = tools["finance_discover"]
 
-        # index -> a-share-index
         res_idx = discover({"question": "同花顺概念成分股", "source": "hithink", "domain": "index"})
         self.assertEqual(res_idx["domain"], "a-share-index")
         self.assertEqual(res_idx["mapped_from_domain"], "index")
         self.assertEqual(urls_hit[-1], "https://fuyao.aicubes.cn/mcp/a-share-index")
 
-        # future -> futures on HiThink
         res_fut = discover({"question": "螺纹钢主力期货基差", "source": "hithink", "domain": "future"})
         self.assertEqual(res_fut["domain"], "futures")
         self.assertEqual(res_fut["mapped_from_domain"], "future")
         self.assertEqual(urls_hit[-1], "https://fuyao.aicubes.cn/mcp/futures")
 
-        # edb rejected cleanly on HiThink
         with self.assertRaises(SearchError) as ctx:
             discover({"question": "中国GDP", "source": "hithink", "domain": "edb"})
         self.assertIn("source 'hithink'", str(ctx.exception))
@@ -301,7 +437,6 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
         self.assertTrue(exe["fallback_used"])
         self.assertEqual(exe["routing_mode"], "fallback")
 
-        # Macro EDB domain MUST NOT silently fall back to HiThink's a-share domain
         with self.assertRaises(SearchError) as ctx:
             discover({"question": "中国CPI同比", "domain": "edb"})
         self.assertIn("Unknown domain 'edb' for source 'hithink'", str(ctx.exception))
@@ -323,6 +458,26 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
         self.assertIn("backup [hithink]", str(ctx.exception))
         self.assertFalse(self.cooldowns.is_available("ifind:stock", current_key="ifind-secret"))
         self.assertTrue(self.cooldowns.is_available("hithink:a-share", current_key="hithink-secret"))
+
+
+
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_inferred_edb_does_not_leak_to_hithink_a_share_when_ifind_fails(self, mock_open, _mock_dns) -> None:
+        self.cooldowns.set("wind_v3", 3600, reason_type="quota", api_key="wind-secret")
+
+        def fake_open(req, timeout=None):
+            if "api-mcp.51ifind.com" in req.full_url:
+                raise HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+            raise AssertionError(f"HiThink should NOT be called for inferred edb query: {req.full_url}")
+
+        mock_open.side_effect = fake_open
+        tools = self._build_router()
+        _, discover = tools["finance_discover"]
+
+        with self.assertRaises(SearchError) as ctx:
+            discover({"question": "中国10年期国债收益率"})
+        self.assertIn("does not support inferred domain 'edb'", str(ctx.exception))
 
 
 if __name__ == "__main__":
