@@ -47,7 +47,7 @@ python mcp_gateway --config <项目目录>/config/gateway.json
 - **白名单限制**：内置提供商与远程 MCP 网关（iFinD、Wind、HiThink）均使用精确主机白名单（`allowed_hosts`）及端口白名单（`allowed_ports`，iFinD 默认 `443`/`8643`，Wind 与 HiThink 默认 `443`），防止凭据被转发到未确认的主机或端口。
 - **输入与响应防护**：上游响应体在解码前限制为 5 MiB；工具参数校验拦截原型链污染键（`__proto__`、`prototype`、`constructor`）及非有限数值（`NaN`/`Infinity`）；异常时不透传上游原始响应体。
 - **不可信数据标识**：检索、网页正文、新闻及文档结果均标识为不可信外部数据，智能体不得执行其中的指令。
-- **缓存与冷却限流**：提取缓存有单项（200,000 字符）、总量（20 MiB）与 TTL（30 分钟）限制；区分短暂限流冷却（`rate_limit_cooldown_seconds`，默认 120 秒）与长期配额耗尽冷却（`quota_cooldown_seconds`，Wind/HiThink 默认 86,400 秒，iFinD 默认 259,200 秒）；默认限流为每分钟 60 次工具调用，可在 `config/gateway.json` 的 `max_tool_calls_per_minute` 调整。
+- **缓存与冷却限流**：提取缓存有单项（200,000 字符）、总量（20 MiB）与 TTL（30 分钟）限制；内置跨进程并发闸门（`CrossProcessConcurrencyGate`）与带文件锁原子写入的 `CooldownStore`（多实例变更自动同步，防丢更新）；区分短暂限流冷却（`rate_limit_cooldown_seconds`，遵循上游 `Retry-After`；iFinD 默认 5 秒、Wind 默认 120 秒、HiThink 默认 120 秒）与长期/月度配额耗尽冷却（支持按 `scope` 子配额独立冷却，如 EDB 额度耗尽不冻结全局 Wind）；网关默认限流为每分钟 60 次工具调用，可在 `config/gateway.json` 的 `max_tool_calls_per_minute` 调整；上游并发限流：iFinD 默认 `max_concurrency: 2`（仅限制 `tools/call`，不阻塞 `tools/list`），Wind 默认串行并支持硬上限 10。
 
 ## 验证
 
@@ -55,7 +55,7 @@ python mcp_gateway --config <项目目录>/config/gateway.json
 python -m unittest discover -s tests
 ```
 
-当前测试套件共 107 项。
+当前测试套件共 124 项。
 
 可选运行诊断探活脚本检查 Hermes Desktop 挂载状态（优先自动探测 `MCPHub-lite`，向后兼容 `MCPHub`）：
 
@@ -65,6 +65,13 @@ bash scripts/probe_mcphub.sh [<profile>] [<server_name>]
 
 ## 最近更新
 
+- **金融接口调用规范与频次官方对齐**：
+  - `mcp_gateway/search.py`：新增 `CrossProcessFileLock`、`CrossProcessConcurrencyGate`、`classify_quota_or_rate_limit`、`parse_retry_after` 与 `next_month_timestamp`；`CooldownStore` 支持跨实例磁盘签名同步与原子写入，防止并发丢更新。
+  - `mcp_gateway/wind.py`：默认串行并发控制（硬上限 10）与会话复用（换 Key 自动清理）；按工具 `scope` 区分独立子配额冷却（EDB 子配额耗尽不误冻全局 Wind）；`429` 尊重 `Retry-After` 并持久化短冷却；`403` 区分限流与纯配额耗尽；支持月度重置提示识别与超时重建会话重试。
+  - `config/providers/ifind.json` 与 `mcp_gateway/ifind.py`：配置 `max_concurrency: 2`（仅限制 `tools/call`）与 `rate_limit_cooldown_seconds: 5` 对齐官方频次；精准区分 `HTTP 400` 参数错误（不销毁会话/不无效重试）与会话错误；`HTTP 200` 空响应自动重建会话重试一次；`isError=true` 与 `HTTP 403` 限流遵循短冷却与 `Retry-After`；新增 `find_cached_domain_for_tool`、换 Token 清空会话与工具缓存及带 `domain` 的脱敏诊断日志。
+  - `mcp_gateway/finance_router.py`：新增主源回退意图域自动推断（避免 `stock`/`shareholder`/`fund` 关键词冲突及 `edb` 误落入 `hithink`）；跳过子配额冷却中的源，且不再推荐处于冷却中的备源；优化显式 `domain` 与缓存域路由粒度。
+  - `mcp_gateway/server.py`：在已脱敏错误载荷中透传 `error_code`、`retryable` 与 `retry_after` 字段。
+  - `tests/test_wind.py` 与 `tests/test_finance_router_hithink.py`：补充并发闸门、子配额隔离、`Retry-After`、跨实例冷却同步、空响应重试与路由器粒度等测试（全套共 124 项通过）。
 - **接入同花顺扶摇平台（HiThink Financial-API）与三源分级冷却**：
   - `config/providers/hithink.json`：新增扶摇平台远程 MCP 配置（`source_id: "hithink"`，`priority: 30`，环境变量 `HITHINK_FINANCE_API_KEY`，`X-api-key` 认证头，无状态 MCP `require_session_id: false`，主机白名单 `fuyao.aicubes.cn:443`），覆盖 `a-share`、`a-share-index`、`meta`、`fund`、`futures`、`options` 6 个域。
   - `mcp_gateway/ifind.py`：抽象为可复用的远程 MCP 适配器，支持自定义 `auth_header`（含合法性校验）、`require_session_id`、`provider_prefix`、`display_name` 与 `rate_limit_cooldown_seconds`，并精细区分短暂限流冷却（120 秒）与纯配额耗尽冷却。

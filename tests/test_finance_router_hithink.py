@@ -480,5 +480,183 @@ class TestThreeSourceFinanceRouter(unittest.TestCase):
         self.assertIn("does not support inferred domain 'edb'", str(ctx.exception))
 
 
+
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_ifind_concurrency_gate_caps_tools_call_and_skips_tools_list(self, mock_open, _mock_dns) -> None:
+        import concurrent.futures
+        import threading
+        import time
+
+        active = {"n": 0, "peak": 0}
+        lock = threading.Lock()
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}', headers={"Mcp-Session-Id": "s-conc"})
+            if method == "notifications/initialized":
+                return _FakeResponse(b"", status=202)
+            if method == "tools/list":
+                return _FakeResponse(
+                    b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_stock_info"},{"name":"search_edb"}]}}'
+                )
+            with lock:
+                active["n"] += 1
+                active["peak"] = max(active["peak"], active["n"])
+            time.sleep(0.08)
+            with lock:
+                active["n"] -= 1
+            return _FakeResponse(b'{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"ok"}]}}')
+
+        mock_open.side_effect = fake_open
+        cfg = _ifind_cfg(20)
+        cfg["max_concurrency"] = 2
+        gw = IFindGateway(cfg, self.cooldowns)
+        gw.list_tools({"domain": "stock"})
+        gw.list_tools({"domain": "edb"})
+
+        jobs = [("stock", "get_stock_info"), ("stock", "get_stock_info"), ("edb", "search_edb"), ("stock", "get_stock_info")]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(lambda j: gw.call_tool({"domain": j[0], "tool_name": j[1], "arguments": {}}), jobs))
+
+        self.assertEqual(len(results), 4)
+        self.assertLessEqual(active["peak"], 2)
+
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_ifind_http_400_invalid_args_does_not_destroy_session_or_retry(self, mock_open, _mock_dns) -> None:
+        init_calls = {"n": 0}
+        call_calls = {"n": 0}
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                init_calls["n"] += 1
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}', headers={"Mcp-Session-Id": "s-400"})
+            if method == "notifications/initialized":
+                return _FakeResponse(b"", status=202)
+            if method == "tools/list":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_stock_info"}]}}')
+            call_calls["n"] += 1
+            raise HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"id":3,"error":{"code":-32602,"message":"Invalid arguments: Missing required argument: query"},"jsonrpc":"2.0"}'),
+            )
+
+        mock_open.side_effect = fake_open
+        gw = IFindGateway(_ifind_cfg(20), self.cooldowns)
+        with self.assertRaises(SearchError) as ctx:
+            gw.call_tool({"domain": "stock", "tool_name": "get_stock_info", "arguments": {}})
+
+        self.assertEqual(ctx.exception.error_code, "INVALID_ARGUMENT")
+        self.assertFalse(ctx.exception.retryable)
+        self.assertEqual(init_calls["n"], 1)
+        self.assertEqual(call_calls["n"], 1)
+        self.assertEqual(gw._sessions.get("stock"), "s-400")
+
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_ifind_empty_http_200_retries_once_then_succeeds(self, mock_open, _mock_dns) -> None:
+        init_calls = {"n": 0}
+        call_calls = {"n": 0}
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                init_calls["n"] += 1
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}', headers={"Mcp-Session-Id": f"s-{init_calls['n']}"})
+            if method == "notifications/initialized":
+                return _FakeResponse(b"", status=202)
+            if method == "tools/list":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_stock_info"}]}}')
+            call_calls["n"] += 1
+            if call_calls["n"] == 1:
+                return _FakeResponse(b"", status=200)
+            return _FakeResponse(b'{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"recovered"}]}}')
+
+        mock_open.side_effect = fake_open
+        gw = IFindGateway(_ifind_cfg(20), self.cooldowns)
+        res = gw.call_tool({"domain": "stock", "tool_name": "get_stock_info", "arguments": {"query": "茅台"}})
+        self.assertEqual(init_calls["n"], 2)
+        self.assertEqual(call_calls["n"], 2)
+        self.assertEqual(res["result"]["content"][0]["text"], "recovered")
+
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_ifind_iserror_429_respects_short_configured_cooldown(self, mock_open, _mock_dns) -> None:
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}', headers={"Mcp-Session-Id": "s-429"})
+            if method == "notifications/initialized":
+                return _FakeResponse(b"", status=202)
+            if method == "tools/list":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_edb"}]}}')
+            return _FakeResponse(
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": 'call failed, status: 429, response: {"answer":"请求过于频繁，请降低频率"}'}],
+                    },
+                }).encode("utf-8")
+            )
+
+        mock_open.side_effect = fake_open
+        cfg = _ifind_cfg(20)
+        cfg["rate_limit_cooldown_seconds"] = 5
+        gw = IFindGateway(cfg, self.cooldowns)
+        with self.assertRaises(SearchError) as ctx:
+            gw.call_tool({"domain": "edb", "tool_name": "search_edb", "arguments": {"query": "10年国债"}})
+
+        self.assertEqual(ctx.exception.error_code, "BLOCKED_RATE_LIMIT")
+        self.assertEqual(ctx.exception.retry_after, 5.0)
+
+    @mock.patch("mcp_gateway.ifind.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("114.114.114.114", 0))])
+    @mock.patch("mcp_gateway.ifind._SECURE_OPENER.open")
+    def test_router_granularity_fixes_edb_explicit_domain_and_cached_eff_domain_backup(self, mock_open, _mock_dns) -> None:
+        # 1. Wind EDB sub-quota cooled (global wind healthy) + explicit domain="edb" with non-keyword question -> pre-skips Wind
+        self.cooldowns.set("wind_v3:edb", 3600, reason_type="quota", api_key="wind-secret")
+
+        def fake_open(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            method = payload["method"]
+            if method == "initialize":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":1,"result":{}}', headers={"Mcp-Session-Id": "s-edb"})
+            if method == "notifications/initialized":
+                return _FakeResponse(b"", status=202)
+            if method == "tools/list":
+                return _FakeResponse(b'{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_edb"}]}}')
+            # tools/call fails with 429 on ifind edb
+            raise HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+
+        mock_open.side_effect = fake_open
+        tools = self._build_router()
+        _, discover = tools["finance_discover"]
+        _, execute = tools["finance_execute"]
+
+        disc = discover({"question": "查询某自定义指标序列", "domain": "edb"})
+        self.assertEqual(disc["active_source"], "ifind")
+        self.assertEqual(disc["domain"], "edb")
+        self.assertTrue(disc["fallback_used"])
+        self.assertEqual(disc["routing_mode"], "fallback")
+
+        # 2. execute omits domain (resolved via cached eff_domain="edb"); both Wind EDB & iFinD EDB unavailable ->
+        #    MUST NOT recommend HiThink (which has no edb domain)!
+        with self.assertRaises(SearchError) as ctx:
+            execute({"source": "ifind", "tool_name": "search_edb", "arguments": {"query": "test"}})
+        self.assertIn("No healthy backup finance source is currently available", str(ctx.exception))
+        self.assertNotIn("hithink", str(ctx.exception).lower())
+
+
 if __name__ == "__main__":
     unittest.main()

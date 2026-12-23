@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 import hashlib
 import ipaddress
 import json
@@ -10,20 +12,260 @@ import os
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 import concurrent.futures
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+if os.name == "nt":
+    import msvcrt  # type: ignore[import-not-found]
+else:
+    import fcntl
+
 
 class SearchError(RuntimeError):
-    def __init__(self, message: str, *, retryable: bool, status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool,
+        status: int | None = None,
+        error_code: str | None = None,
+        cooldown_scope: str | None = None,
+        retry_after: float | None = None,
+    ):
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.error_code = error_code
+        self.cooldown_scope = cooldown_scope
+        self.retry_after = retry_after
+
+
+# =========================================================================
+# 【功能块：跨模块共享的限流/配额分类、Retry-After 解析与跨进程文件锁】
+# =========================================================================
+_SHARED_QUOTA_HINTS = (
+    "quota",
+    "quota_exceeded",
+    "quota exceeded",
+    "insufficient balance",
+    "out of credit",
+    "usage limit",
+    "配额不足",
+    "配额已用完",
+    "配额超限",
+    "额度不足",
+    "额度已用完",
+    "额度耗尽",
+    "调用次数已用完",
+    "调用次数超限",
+    "请求次数超限",
+    "次数已用完",
+    "次数用完",
+    "余额不足",
+    "用量超限",
+    "积分不足",
+    "积分用完",
+)
+
+_SHARED_RATE_LIMIT_HINTS = (
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "too_many_requests",
+    "frequency limit",
+    "qps",
+    "限流",
+    "请求过于频繁",
+    "访问过于频繁",
+    "调用过于频繁",
+    "频率超限",
+    "频率限制",
+    "请求频次超限",
+    "调用频率超限",
+    "并发超限",
+    "并发限制",
+)
+
+_SHORT_WINDOW_MARKERS = (
+    "每秒",
+    "每分钟",
+    "每小时",
+    "per second",
+    "per minute",
+    "qps",
+    "并发",
+)
+
+_MONTHLY_QUOTA_MARKERS = ("本月", "当月", "余额", "积分", "套餐")
+
+
+def classify_quota_or_rate_limit(text: str) -> str | None:
+    """Classify upstream error text into 'quota', 'rate_limit', or None."""
+    lowered = str(text or "").lower()
+    if not lowered.strip():
+        return None
+    has_quota = any(h in lowered for h in _SHARED_QUOTA_HINTS)
+    has_rate = any(h in lowered for h in _SHARED_RATE_LIMIT_HINTS)
+    if has_quota:
+        # 例如“每分钟调用次数超限”属于短窗口频控而非月度/余额配额耗尽
+        if any(m in lowered for m in _SHORT_WINDOW_MARKERS) and not any(
+            m in lowered for m in _MONTHLY_QUOTA_MARKERS
+        ):
+            return "rate_limit"
+        return "quota"
+    if has_rate:
+        return "rate_limit"
+    return None
+
+
+def parse_retry_after(headers: Any) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date), clamped to [1, 3600]s."""
+    if not headers:
+        return None
+    raw_val: str | None = None
+    if hasattr(headers, "get"):
+        raw_val = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw_val:
+        return None
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)
+            secs = dt.timestamp() - time.time()
+        except Exception:
+            return None
+    if secs <= 0:
+        return None
+    return max(1.0, min(3600.0, secs))
+
+
+def next_month_timestamp(now: float | None = None) -> float:
+    """Return local epoch timestamp for 00:00:00 on the 1st of next month."""
+    dt = datetime.fromtimestamp(time.time() if now is None else now)
+    if dt.month == 12:
+        nxt = datetime(dt.year + 1, 1, 1, 0, 0, 0)
+    else:
+        nxt = datetime(dt.year, dt.month + 1, 1, 0, 0, 0)
+    return nxt.timestamp()
+
+
+class CrossProcessFileLock:
+    """Stdlib-only cross-process exclusive file lock (fcntl on POSIX, msvcrt on Windows)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fd: int | None = None
+
+    def acquire(self, *, nonblocking: bool = False) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name == "nt":
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+                while True:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if nonblocking:
+                            os.close(fd)
+                            return False
+                        time.sleep(0.02)
+            else:
+                flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+                try:
+                    fcntl.flock(fd, flags)
+                except BlockingIOError:
+                    os.close(fd)
+                    return False
+        except Exception:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        fd = self._fd
+        if fd is None:
+            return
+        self._fd = None
+        try:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "CrossProcessFileLock":
+        self.acquire(nonblocking=False)
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.release()
+
+
+class CrossProcessConcurrencyGate:
+    """In-process + cross-process concurrency slot gate (pure stdlib, no artificial sleep)."""
+
+    def __init__(
+        self,
+        max_concurrency: int,
+        lock_dir: Path | None,
+        provider_key: str,
+        *,
+        hard_cap: int = 10,
+    ) -> None:
+        self.max_concurrency = max(1, min(hard_cap, int(max_concurrency)))
+        self._sem = threading.BoundedSemaphore(self.max_concurrency)
+        self._lock_dir = lock_dir
+        self._provider_key = provider_key
+
+    @contextmanager
+    def acquire(self) -> Iterator[None]:
+        with self._sem:
+            if self._lock_dir is None:
+                yield
+                return
+            if self.max_concurrency == 1:
+                slot_lock = CrossProcessFileLock(self._lock_dir / f".{self._provider_key}.slot0.lock")
+                with slot_lock:
+                    yield
+                return
+
+            acquired: CrossProcessFileLock | None = None
+            while acquired is None:
+                for idx in range(self.max_concurrency):
+                    candidate = CrossProcessFileLock(
+                        self._lock_dir / f".{self._provider_key}.slot{idx}.lock"
+                    )
+                    if candidate.acquire(nonblocking=True):
+                        acquired = candidate
+                        break
+                if acquired is None:
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                acquired.release()
 
 
 @dataclass
@@ -48,19 +290,23 @@ _MAX_PROVIDER_RESPONSE_BYTES = 5 * 1024 * 1024
 
 
 # =========================================================================
-# 【功能块：持久化冷却状态管理器（支持跨月重置自适应与 Key 变更解冻自适应）】
-# - 输入：path (Path): 冷却状态持久化 JSON 文件路径
-# - 功能：1. 记录并持久化各提供商的冷却到期时间戳、进入冷却时的月份（YYYY-MM）与 API Key 哈希；
-#         2. 跨月自动解冻（月初自适应）：检测到跨入新自然月时，自动将上月因配额耗尽沉睡的服务解冻复活；
-#         3. 密钥变更自动解冻（Key自适应）：检测到用户在 .env 中更换了 API Key 时，秒级清除冷却复活服务；
-#         4. 100% 向后兼容：兼容旧版本仅存 float 时间戳的历史数据格式。
-# - 输出：CooldownStore 实例
+# 【功能块：持久化冷却状态管理器（支持跨进程同步、跨月重置自适应与 Key 变更解冻自适应）】
 # =========================================================================
 class CooldownStore:
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.RLock()
-        self._state: dict[str, dict[str, Any]] = self._load()
+        self._lock_path = self.path.parent / f".{self.path.name}.lock"
+        self._last_stat: tuple[int, int, int] | None = None
+        self._state: dict[str, dict[str, Any]] = {}
+        self._sync_from_disk(force=True)
+
+    def _stat_sig(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.path.stat()
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     def _load(self) -> dict[str, dict[str, Any]]:
         try:
@@ -74,21 +320,48 @@ class CooldownStore:
                         "until": float(val),
                         "reason_type": "rate_limit",
                         "month": "",
-                        "key_hash": ""
+                        "key_hash": "",
                     }
                 elif isinstance(val, dict):
                     loaded[str(key)] = {
                         "until": float(val.get("until", 0)),
                         "reason_type": str(val.get("reason_type", "rate_limit")),
                         "month": str(val.get("month", "")),
-                        "key_hash": str(val.get("key_hash", ""))
+                        "key_hash": str(val.get("key_hash", "")),
                     }
             return loaded
         except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError):
             return {}
 
+    def _sync_from_disk(self, *, force: bool = False) -> None:
+        with self._lock:
+            sig = self._stat_sig()
+            if not force and sig == self._last_stat:
+                return
+            if sig is None:
+                self._state = {}
+                self._last_stat = None
+                return
+            self._state = self._load()
+            self._last_stat = self._stat_sig()
+
+    def _write_atomic(self, state: dict[str, dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        unique_tmp = self.path.parent / f"{self.path.stem}_{os.getpid()}_{time.time_ns()}.tmp"
+        unique_tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+        unique_tmp.replace(self.path)
+        self._state = state
+        self._last_stat = self._stat_sig()
+
+    def get_record(self, provider_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            self._sync_from_disk()
+            record = self._state.get(provider_id)
+            return dict(record) if isinstance(record, dict) else None
+
     def is_available(self, provider_id: str, current_key: str = "") -> bool:
         with self._lock:
+            self._sync_from_disk()
             record = self._state.get(provider_id)
             if not record:
                 return True
@@ -116,6 +389,7 @@ class CooldownStore:
 
     def get_until(self, provider_id: str) -> float:
         with self._lock:
+            self._sync_from_disk()
             record = self._state.get(provider_id)
             if isinstance(record, dict):
                 return float(record.get("until", 0))
@@ -128,46 +402,37 @@ class CooldownStore:
         provider_id: str,
         seconds: int | float,
         reason_type: str = "rate_limit",
-        api_key: str = ""
+        api_key: str = "",
+        *,
+        until_ts: float | None = None,
     ) -> None:
         with self._lock:
             key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16] if api_key else ""
             current_month = time.strftime("%Y-%m", time.localtime())
-            self._state[provider_id] = {
-                "until": time.time() + seconds,
+            target_until = float(until_ts) if until_ts is not None else (time.time() + float(seconds))
+            new_entry = {
+                "until": target_until,
                 "reason_type": reason_type,
                 "month": current_month,
-                "key_hash": key_hash
+                "key_hash": key_hash,
             }
-            self._save()
+            try:
+                with CrossProcessFileLock(self._lock_path):
+                    disk_state = self._load()
+                    disk_state[provider_id] = new_entry
+                    self._write_atomic(disk_state)
+            except OSError:
+                self._state[provider_id] = new_entry
 
     def clear(self, provider_id: str) -> None:
         with self._lock:
-            self._state.pop(provider_id, None)
             try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                disk_state = self._load()
-                disk_state.pop(provider_id, None)
-                self._state = disk_state
-                unique_tmp = self.path.parent / f"{self.path.stem}_{os.getpid()}_{time.time_ns()}.tmp"
-                unique_tmp.write_text(json.dumps(self._state, indent=2, ensure_ascii=False), encoding="utf-8")
-                unique_tmp.replace(self.path)
+                with CrossProcessFileLock(self._lock_path):
+                    disk_state = self._load()
+                    disk_state.pop(provider_id, None)
+                    self._write_atomic(disk_state)
             except OSError:
-                pass
-
-    def _save(self) -> None:
-        with self._lock:
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                disk_state = self._load()
-                merged = {**disk_state, **self._state}
-                self._state = merged
-                unique_tmp = self.path.parent / f"{self.path.stem}_{os.getpid()}_{time.time_ns()}.tmp"
-                unique_tmp.write_text(json.dumps(self._state, indent=2, ensure_ascii=False), encoding="utf-8")
-                unique_tmp.replace(self.path)
-            except OSError:
-                pass
-
+                self._state.pop(provider_id, None)
 
 class SearchGateway:
     def __init__(

@@ -10,6 +10,8 @@
       "timeout_seconds": 60,
       "init_timeout_seconds": 30,
       "notify_timeout_seconds": 10,
+      "max_concurrency": 2,
+      "rate_limit_cooldown_seconds": 5,
       "quota_cooldown_seconds": 259200,
       "allowed_hosts": [
         "api-mcp.51ifind.com"

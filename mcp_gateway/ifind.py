@@ -13,12 +13,19 @@ import socket
 import ssl
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-from .search import CooldownStore, SearchError
+from .search import (
+    CooldownStore,
+    CrossProcessConcurrencyGate,
+    SearchError,
+    classify_quota_or_rate_limit,
+    parse_retry_after,
+)
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -48,43 +55,7 @@ _MAX_PARAM_DEPTH = 16
 _BLOCKED_PARAM_KEYS = frozenset({"__proto__", "prototype", "constructor"})
 _PLACEHOLDER_TOKENS = frozenset({"", "your ifind-mcp key", "your_ifind_mcp_token", "your_hithink_finance_api_key", "your mcp key"})
 
-# 仅匹配明确的配额/限流语义，避免把普通业务词（如"分红次数"、"batch exceeded"）误判为全源配额耗尽
-_QUOTA_HINTS = (
-    "quota",
-    "rate limit",
-    "too many requests",
-    "insufficient balance",
-    "out of credit",
-    "usage limit",
-    "quota_exceeded",
-    "quota exceeded",
-    "frequency limit",
-    "配额不足",
-    "配额已用完",
-    "配额超限",
-    "额度不足",
-    "额度已用完",
-    "额度耗尽",
-    "调用次数已用完",
-    "调用次数超限",
-    "请求次数超限",
-    "次数已用完",
-    "限流",
-    "余额不足",
-    "用量超限",
-)
-_TRANSIENT_RATE_HINTS = frozenset({"rate limit", "too many requests", "frequency limit", "限流"})
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
-
-
-def _is_quota_text(text: str) -> bool:
-    lowered = text.lower()
-    return any(h in lowered for h in _QUOTA_HINTS)
-
-
-def _is_pure_quota_exhaustion(text: str) -> bool:
-    lowered = text.lower()
-    return any(h in lowered for h in _QUOTA_HINTS if h not in _TRANSIENT_RATE_HINTS)
 
 
 def _sanitize_error_snippet(raw: str, *, token: str = "", limit: int = 400) -> str:
@@ -101,11 +72,11 @@ def _sanitize_error_snippet(raw: str, *, token: str = "", limit: int = 400) -> s
 def _validate_params(params: Any) -> None:
     """Validate tool call arguments against prototype pollution, excessive nesting, and non-finite numbers."""
     if not isinstance(params, dict):
-        raise SearchError("arguments must be a JSON object", retryable=False)
+        raise SearchError("arguments must be a JSON object", retryable=False, error_code="INVALID_ARGUMENT")
 
     def _walk(value: Any, depth: int = 0) -> None:
         if depth > _MAX_PARAM_DEPTH:
-            raise SearchError("arguments exceed maximum nesting depth", retryable=False)
+            raise SearchError("arguments exceed maximum nesting depth", retryable=False, error_code="INVALID_ARGUMENT")
         if value is None:
             return
         if isinstance(value, list):
@@ -115,19 +86,19 @@ def _validate_params(params: Any) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
                 if not isinstance(key, str) or key in _BLOCKED_PARAM_KEYS:
-                    raise SearchError("arguments contain a blocked or invalid key", retryable=False)
+                    raise SearchError("arguments contain a blocked or invalid key", retryable=False, error_code="INVALID_ARGUMENT")
                 _walk(item, depth + 1)
             return
         if isinstance(value, float) and not math.isfinite(value):
-            raise SearchError("arguments contain a non-finite number (NaN/Infinity)", retryable=False)
+            raise SearchError("arguments contain a non-finite number (NaN/Infinity)", retryable=False, error_code="INVALID_ARGUMENT")
         if not isinstance(value, (str, int, float, bool)):
-            raise SearchError("arguments contain an unsupported value type", retryable=False)
+            raise SearchError("arguments contain an unsupported value type", retryable=False, error_code="INVALID_ARGUMENT")
 
     _walk(params)
     try:
         json.dumps(params, allow_nan=False)
     except (TypeError, ValueError) as exc:
-        raise SearchError("arguments cannot be serialized as strict JSON", retryable=False) from exc
+        raise SearchError("arguments cannot be serialized as strict JSON", retryable=False, error_code="INVALID_ARGUMENT") from exc
 
 
 def _parse_rpc_body(text: str, content_type: str) -> Any:
@@ -199,7 +170,7 @@ class IFindGateway:
         self.env_key = str(cap_config.get("env_key", "IFIND_MCP_TOKEN"))
         raw_auth_header = str(cap_config.get("auth_header", "Authorization")).strip()
         if not _HEADER_NAME_RE.fullmatch(raw_auth_header):
-            raise SearchError("Invalid auth_header configuration", retryable=False)
+            raise SearchError("Invalid auth_header configuration", retryable=False, error_code="INVALID_ARGUMENT")
         self.auth_header = raw_auth_header
         self.auth_prefix = str(cap_config.get("auth_prefix", ""))
         self.require_session_id = bool(cap_config.get("require_session_id", True))
@@ -231,6 +202,20 @@ class IFindGateway:
         self._tool_names: dict[str, set[str]] = {}
         self._last_token_hash: str = ""
 
+        raw_max_conc = cap_config.get("max_concurrency")
+        if isinstance(raw_max_conc, int) and not isinstance(raw_max_conc, bool) and raw_max_conc > 0:
+            lock_dir = cooldown_store.path.parent if hasattr(cooldown_store, "path") and isinstance(cooldown_store.path, Path) else None
+            self._concurrency_gate: CrossProcessConcurrencyGate | None = CrossProcessConcurrencyGate(
+                raw_max_conc,
+                lock_dir=lock_dir,
+                provider_key=self.provider_prefix,
+                hard_cap=10,
+            )
+            self.max_concurrency: int | None = self._concurrency_gate.max_concurrency
+        else:
+            self._concurrency_gate = None
+            self.max_concurrency = None
+
     def _get_domain_lock(self, domain: str) -> threading.Lock:
         with self._lock:
             lock = self._domain_locks.get(domain)
@@ -251,6 +236,7 @@ class IFindGateway:
             raise SearchError(
                 f"{self.env_key} is not configured in config/.env",
                 retryable=False,
+                error_code="BLOCKED_KEY",
             )
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
         with self._lock:
@@ -272,31 +258,31 @@ class IFindGateway:
 
     def _validate_endpoint(self, domain: str, endpoint: str) -> None:
         if not isinstance(endpoint, str) or not endpoint.startswith("https://"):
-            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint must be an HTTPS URL", retryable=False)
+            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint must be an HTTPS URL", retryable=False, error_code="INVALID_ARGUMENT")
         parsed = urlsplit(endpoint)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint is not a valid HTTPS URL", retryable=False)
+            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint is not a valid HTTPS URL", retryable=False, error_code="INVALID_ARGUMENT")
         port = parsed.port if parsed.port is not None else 443
         if port not in self.allowed_ports:
-            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint port {port} is not allowed", retryable=False)
+            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint port {port} is not allowed", retryable=False, error_code="INVALID_ARGUMENT")
         hostname = parsed.hostname.lower()
         if not self.allowed_hosts or hostname not in {h.lower() for h in self.allowed_hosts}:
-            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint host is not in allowed_hosts", retryable=False)
+            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint host is not in allowed_hosts", retryable=False, error_code="INVALID_ARGUMENT")
         if hostname in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"):
-            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint resolves to a non-public address", retryable=False)
+            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint resolves to a non-public address", retryable=False, error_code="INVALID_ARGUMENT")
         try:
             ip = ipaddress.ip_address(hostname)
             if not ip.is_global:
-                raise SearchError(f"{self.provider_prefix}:{domain}: endpoint resolves to a non-public address", retryable=False)
+                raise SearchError(f"{self.provider_prefix}:{domain}: endpoint resolves to a non-public address", retryable=False, error_code="INVALID_ARGUMENT")
             return
         except ValueError:
             pass
         try:
             addresses = {record[4][0] for record in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)}
         except socket.gaierror as exc:
-            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint hostname cannot be resolved", retryable=False) from exc
+            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint hostname cannot be resolved", retryable=False, error_code="BLOCKED_RUNTIME") from exc
         if not addresses or any(not ipaddress.ip_address(addr).is_global for addr in addresses):
-            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint resolves to a non-public address", retryable=False)
+            raise SearchError(f"{self.provider_prefix}:{domain}: endpoint resolves to a non-public address", retryable=False, error_code="INVALID_ARGUMENT")
 
     def _headers(
         self,
@@ -350,7 +336,7 @@ class IFindGateway:
             with _SECURE_OPENER.open(req, timeout=timeout) as resp:
                 raw = resp.read(_MAX_PROVIDER_RESPONSE_BYTES + 1)
                 if len(raw) > _MAX_PROVIDER_RESPONSE_BYTES:
-                    raise SearchError(f"{self.display_name} response body exceeded 5 MiB limit", retryable=False)
+                    raise SearchError(f"{self.display_name} response body exceeded 5 MiB limit", retryable=False, error_code="BLOCKED_RUNTIME")
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 content_type = resp_headers.get("content-type", "")
                 parsed = _parse_rpc_body(raw.decode("utf-8", errors="replace"), content_type)
@@ -362,6 +348,7 @@ class IFindGateway:
             except Exception:
                 err_body = ""
             err_snippet = _sanitize_error_snippet(err_body, token=token, limit=300)
+            retry_after = parse_retry_after(getattr(exc, "headers", None))
 
             if status in (402, 432):
                 self.cooldowns.set(
@@ -374,10 +361,12 @@ class IFindGateway:
                     f"{self.display_name} quota exhausted for domain '{domain}' (HTTP {status}).",
                     retryable=True,
                     status=status,
+                    error_code="BLOCKED_QUOTA",
                 ) from exc
             if status == 429:
-                is_quota = _is_pure_quota_exhaustion(err_body)
-                cd = self.quota_cooldown_seconds if is_quota else self.rate_limit_cooldown_seconds
+                kind = classify_quota_or_rate_limit(err_body) or "rate_limit"
+                is_quota = kind == "quota"
+                cd = self.quota_cooldown_seconds if is_quota else (retry_after or self.rate_limit_cooldown_seconds)
                 rtype = "quota" if is_quota else "rate_limit"
                 self.cooldowns.set(
                     provider_key,
@@ -386,33 +375,42 @@ class IFindGateway:
                     api_key=token,
                 )
                 raise SearchError(
-                    f"{self.display_name} rate limit exceeded for domain '{domain}' (HTTP 429, cooldown {cd}s).",
+                    f"{self.display_name} {rtype} exceeded for domain '{domain}' (HTTP 429, cooldown {int(cd)}s).",
                     retryable=True,
                     status=429,
+                    error_code="BLOCKED_QUOTA" if is_quota else "BLOCKED_RATE_LIMIT",
+                    retry_after=None if is_quota else float(cd),
                 ) from exc
             if status == 403:
-                if _is_quota_text(err_body):
+                kind = classify_quota_or_rate_limit(err_body)
+                if kind in ("quota", "rate_limit"):
+                    is_quota = kind == "quota"
+                    cd = self.quota_cooldown_seconds if is_quota else (retry_after or self.rate_limit_cooldown_seconds)
                     self.cooldowns.set(
                         provider_key,
-                        self.quota_cooldown_seconds,
-                        reason_type="quota",
+                        cd,
+                        reason_type=kind,
                         api_key=token,
                     )
                     raise SearchError(
-                        f"{self.display_name} quota or rate limit exceeded for domain '{domain}' (HTTP 403).",
+                        f"{self.display_name} {kind} exceeded for domain '{domain}' (HTTP 403, cooldown {int(cd)}s).",
                         retryable=True,
                         status=403,
+                        error_code="BLOCKED_QUOTA" if is_quota else "BLOCKED_RATE_LIMIT",
+                        retry_after=None if is_quota else float(cd),
                     ) from exc
                 raise SearchError(
                     f"{self.display_name} authentication or permission failed (HTTP {status}). Check {self.env_key}.",
                     retryable=False,
                     status=status,
+                    error_code="BLOCKED_KEY",
                 ) from exc
             if status == 401:
                 raise SearchError(
                     f"{self.display_name} authentication or permission failed (HTTP {status}). Check {self.env_key}.",
                     retryable=False,
                     status=status,
+                    error_code="BLOCKED_KEY",
                 ) from exc
             if err_snippet:
                 self.logger.warning(
@@ -422,16 +420,39 @@ class IFindGateway:
                     domain,
                     err_snippet,
                 )
+            if status == 400 and err_body:
+                try:
+                    parsed_err = json.loads(err_body)
+                except Exception:
+                    parsed_err = None
+                if isinstance(parsed_err, dict) and isinstance(parsed_err.get("error"), dict):
+                    rpc_err = parsed_err["error"]
+                    rpc_code = rpc_err.get("code")
+                    rpc_msg = str(rpc_err.get("message", "")).lower()
+                    if (
+                        rpc_code == -32602
+                        or "invalid arguments" in rpc_msg
+                        or "missing required argument" in rpc_msg
+                    ) and "session" not in rpc_msg:
+                        raise SearchError(
+                            f"{self.display_name} invalid arguments for domain '{domain}' (HTTP 400): {err_snippet}",
+                            retryable=False,
+                            status=400,
+                            error_code="INVALID_ARGUMENT",
+                        ) from exc
             suffix = f": {err_snippet}" if (status == 400 and err_snippet) else ""
+            is_retryable = status >= 500 or status == 404
             raise SearchError(
                 f"{self.display_name} upstream HTTP error for domain '{domain}' (HTTP {status}){suffix}.",
-                retryable=status >= 500 or status == 404,
+                retryable=is_retryable,
                 status=status,
+                error_code="BLOCKED_RUNTIME" if is_retryable else "TOOL_ERROR",
             ) from exc
         except (URLError, TimeoutError, socket.timeout) as exc:
             raise SearchError(
                 f"{self.display_name} network or timeout error for domain '{domain}': {type(exc).__name__}",
                 retryable=True,
+                error_code="BLOCKED_RUNTIME",
             ) from exc
 
     def _ensure_session(self, domain: str, token: str) -> str:
@@ -469,6 +490,7 @@ class IFindGateway:
                 raise SearchError(
                     f"{self.display_name} initialize succeeded for '{domain}' but returned no Mcp-Session-Id",
                     retryable=True,
+                    error_code="BLOCKED_RUNTIME",
                 )
 
             negotiated_ver = ""
@@ -506,16 +528,24 @@ class IFindGateway:
     def _check_domain_and_cooldown(self, domain: Any) -> tuple[str, str]:
         if not isinstance(domain, str) or domain not in self.domains:
             available = ", ".join(sorted(self.domains.keys()))
-            raise SearchError(f"Unknown {self.display_name} domain '{domain}'. Available: {available}", retryable=False)
+            raise SearchError(
+                f"Unknown {self.display_name} domain '{domain}'. Available: {available}",
+                retryable=False,
+                error_code="INVALID_ARGUMENT",
+            )
         token = self._get_token()
         provider_key = f"{self.provider_prefix}:{domain}"
         if not self.cooldowns.is_available(provider_key, current_key=token):
-            until = self.cooldowns.get_until(provider_key)
+            rec = self.cooldowns.get_record(provider_key) if hasattr(self.cooldowns, "get_record") else None
+            until = float(rec.get("until", 0.0)) if isinstance(rec, dict) else self.cooldowns.get_until(provider_key)
+            rtype = str(rec.get("reason_type", "rate_limit")) if isinstance(rec, dict) else "rate_limit"
             remaining = max(0, int(until - time.time()))
+            err_code = "BLOCKED_QUOTA" if rtype == "quota" else "BLOCKED_RATE_LIMIT"
             raise SearchError(
-                f"{self.display_name} domain '{domain}' is cooling down due to quota/rate limit ({remaining}s remaining).",
+                f"{self.display_name} domain '{domain}' is cooling down due to {rtype} ({remaining}s remaining).",
                 retryable=True,
                 status=429,
+                error_code=err_code,
             )
         return domain, token
 
@@ -539,7 +569,12 @@ class IFindGateway:
                     domain, payload, token, timeout=self.timeout, session_id=session_id
                 )
             except SearchError as exc:
-                if exc.status in (400, 404) and attempt == 0 and session_id:
+                if (
+                    exc.status in (400, 404)
+                    and getattr(exc, "error_code", None) != "INVALID_ARGUMENT"
+                    and attempt == 0
+                    and session_id
+                ):
                     self.logger.info(
                         "%s session rejected for '%s' (HTTP %s); re-initializing",
                         self.display_name,
@@ -550,30 +585,47 @@ class IFindGateway:
                     continue
                 raise
 
+            if data is None:
+                if attempt == 0:
+                    self.logger.warning(
+                        "%s upstream returned empty response for '%s'; re-initializing session and retrying once",
+                        self.display_name,
+                        domain,
+                    )
+                    self._invalidate_session(domain, expected_session_id=session_id)
+                    continue
+                raise SearchError(
+                    f"{self.display_name} upstream returned an empty response for '{domain}'",
+                    retryable=True,
+                    error_code="BLOCKED_RUNTIME",
+                )
+
             if _is_session_error(data) and attempt == 0:
                 self.logger.info("%s session rejected for '%s'; re-initializing", self.display_name, domain)
                 self._invalidate_session(domain, expected_session_id=session_id)
                 continue
             return data
 
-        raise SearchError(f"{self.display_name} request failed after session re-initialization for '{domain}'", retryable=True)
+        raise SearchError(f"{self.display_name} request failed after session re-initialization for '{domain}'", retryable=True, error_code="BLOCKED_RUNTIME")
 
     def _apply_quota_cooldown_if_needed(self, domain: str, token: str, raw_text: str) -> None:
-        if not _is_quota_text(raw_text):
+        kind = classify_quota_or_rate_limit(raw_text)
+        if not kind:
             return
-        is_quota = _is_pure_quota_exhaustion(raw_text)
+        is_quota = kind == "quota"
         cd = self.quota_cooldown_seconds if is_quota else self.rate_limit_cooldown_seconds
-        rtype = "quota" if is_quota else "rate_limit"
         self.cooldowns.set(
             f"{self.provider_prefix}:{domain}",
             cd,
-            reason_type=rtype,
+            reason_type=kind,
             api_key=token,
         )
         raise SearchError(
-            f"{self.display_name} {rtype} exceeded for domain '{domain}' (cooldown {cd}s)",
+            f"{self.display_name} {kind} exceeded for domain '{domain}' (cooldown {int(cd)}s)",
             retryable=True,
             status=429,
+            error_code="BLOCKED_QUOTA" if is_quota else "BLOCKED_RATE_LIMIT",
+            retry_after=None if is_quota else float(cd),
         )
 
     def list_tools(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -602,11 +654,11 @@ class IFindGateway:
             self._apply_quota_cooldown_if_needed(domain, token, raw_msg)
             suffix = f" (code {err_code})" if isinstance(err_code, int) else ""
             # 严格遵守对外脱敏约定：仅向外暴露错误码，详细脱敏文本仅留存本地 gateway.log
-            raise SearchError(f"{self.display_name} tools/list failed{suffix}", retryable=False)
+            raise SearchError(f"{self.display_name} tools/list failed{suffix}", retryable=False, error_code="TOOL_ERROR")
 
         tools = data.get("result", {}).get("tools") if isinstance(data, dict) else None
         if not isinstance(tools, list):
-            raise SearchError(f"{self.display_name} returned invalid tools/list response for '{domain}'", retryable=True)
+            raise SearchError(f"{self.display_name} returned invalid tools/list response for '{domain}'", retryable=True, error_code="BLOCKED_RUNTIME")
 
         valid_names = {
             t["name"]
@@ -623,7 +675,7 @@ class IFindGateway:
         domain, token = self._check_domain_and_cooldown(arguments.get("domain"))
         tool_name = arguments.get("tool_name")
         if not isinstance(tool_name, str) or not tool_name.strip():
-            raise SearchError("tool_name must be a non-empty string", retryable=False)
+            raise SearchError("tool_name must be a non-empty string", retryable=False, error_code="INVALID_ARGUMENT")
         tool_name = tool_name.strip()
 
         tool_args = arguments.get("arguments", {})
@@ -643,14 +695,26 @@ class IFindGateway:
             raise SearchError(
                 f"Unknown tool '{tool_name}' for {self.display_name} domain '{domain}'. Available: {sample}",
                 retryable=False,
+                error_code="INVALID_ARGUMENT",
             )
 
-        data = self._rpc_with_session_retry(
-            domain,
-            token,
-            "tools/call",
-            {"name": tool_name, "arguments": tool_args},
-        )
+        if self._concurrency_gate is not None:
+            with self._concurrency_gate.acquire():
+                # 拿到并发槽位后复检冷却状态，若前一并发刚触发限流则立即短路
+                domain, token = self._check_domain_and_cooldown(domain)
+                data = self._rpc_with_session_retry(
+                    domain,
+                    token,
+                    "tools/call",
+                    {"name": tool_name, "arguments": tool_args},
+                )
+        else:
+            data = self._rpc_with_session_retry(
+                domain,
+                token,
+                "tools/call",
+                {"name": tool_name, "arguments": tool_args},
+            )
         if isinstance(data, dict) and "error" in data:
             err_obj = data["error"]
             err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
@@ -666,7 +730,7 @@ class IFindGateway:
             )
             self._apply_quota_cooldown_if_needed(domain, token, raw_msg)
             suffix = f" (code {err_code})" if isinstance(err_code, int) else ""
-            raise SearchError(f"{self.display_name} tool '{tool_name}' failed{suffix}", retryable=False, status=400)
+            raise SearchError(f"{self.display_name} tool '{tool_name}' failed{suffix}", retryable=False, status=400, error_code="TOOL_ERROR")
 
         result = data.get("result", data) if isinstance(data, dict) else data
         if isinstance(result, dict) and result.get("isError") is True:

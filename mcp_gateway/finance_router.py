@@ -185,8 +185,18 @@ def _resolve_default_domain(cap_def: dict[str, Any], domains: dict[str, str]) ->
     return sorted(domains.keys())[0]
 
 
+_UNAVAILABLE_ERROR_CODES = frozenset(
+    {"BLOCKED_QUOTA", "BLOCKED_SUB_QUOTA", "BLOCKED_RATE_LIMIT", "BLOCKED_KEY", "BLOCKED_RUNTIME"}
+)
+
+
 def _is_source_unavailability_error(exc: SearchError) -> bool:
     """Distinguish upstream quota/cooldown/auth/network unavailability from caller arg typos."""
+    err_code = getattr(exc, "error_code", None)
+    if err_code in _UNAVAILABLE_ERROR_CODES:
+        return True
+    if err_code in ("INVALID_ARGUMENT", "TOOL_ERROR", "PERMISSION_DENIED"):
+        return False
     if exc.retryable or exc.status in (401, 402, 403, 429, 432):
         return True
     lowered = str(exc).lower()
@@ -196,6 +206,7 @@ def _is_source_unavailability_error(exc: SearchError) -> bool:
             "not configured",
             "missing wind api key",
             "quota cooldown",
+            "rate limit cooldown",
             "cooling down",
         )
     )
@@ -297,6 +308,7 @@ class FinanceRouterGateway:
                             f"Source '{src.source_id}' does not support inferred domain '{wanted}'. Available: {available}",
                             retryable=False,
                             status=400,
+                            error_code="INVALID_ARGUMENT",
                         )
             if tool_name:
                 finder = getattr(src.gateway, "find_cached_domain_for_tool", None)
@@ -312,9 +324,9 @@ class FinanceRouterGateway:
                 return "a-share", False
             if valid_domains:
                 return valid_domains[0], False
-            raise SearchError(f"No domains are configured for source '{src.source_id}'", retryable=False)
+            raise SearchError(f"No domains are configured for source '{src.source_id}'", retryable=False, error_code="BLOCKED_RUNTIME")
         if not isinstance(domain_arg, str) or not domain_arg.strip():
-            raise SearchError("domain must be a non-empty string", retryable=False)
+            raise SearchError("domain must be a non-empty string", retryable=False, error_code="INVALID_ARGUMENT")
         clean = domain_arg.strip()
         if clean in src.gateway.domains:
             return clean, False
@@ -326,11 +338,12 @@ class FinanceRouterGateway:
             f"Unknown domain '{clean}' for source '{src.source_id}'. Available: {available}",
             retryable=False,
             status=400,
+            error_code="INVALID_ARGUMENT",
         )
 
     def _validate_global_domain_arg(self, domain_arg: Any) -> str:
         if not isinstance(domain_arg, str) or not domain_arg.strip():
-            raise SearchError("domain must be a non-empty string", retryable=False)
+            raise SearchError("domain must be a non-empty string", retryable=False, error_code="INVALID_ARGUMENT")
         clean = domain_arg.strip()
         remote_sources = [src for src in self.sources if src.mode == "remote_mcp"]
         if not remote_sources:
@@ -342,13 +355,14 @@ class FinanceRouterGateway:
             except SearchError:
                 continue
         all_domains = ", ".join(self._remote_mcp_domains())
-        raise SearchError(f"Unknown finance domain '{clean}'. Available: {all_domains}", retryable=False, status=400)
+        raise SearchError(f"Unknown finance domain '{clean}'. Available: {all_domains}", retryable=False, status=400, error_code="INVALID_ARGUMENT")
 
     def _is_source_ready(self, src: FinanceSource, domain_arg: Any = None) -> bool:
         if src.mode == "remote_mcp_v3":
             try:
                 api_key = src.gateway._load_api_key()
-                src.gateway._check_cooldown(api_key=api_key)
+                scope = domain_arg.strip().lower() if isinstance(domain_arg, str) and domain_arg.strip() else None
+                src.gateway._check_cooldown(api_key=api_key, scope=scope if scope == "edb" else None)
                 return True
             except SearchError:
                 return False
@@ -370,7 +384,8 @@ class FinanceRouterGateway:
         if primary.mode == "remote_mcp_v3":
             try:
                 api_key = primary.gateway._load_api_key()
-                primary.gateway._check_cooldown(api_key=api_key)
+                scope = domain_arg.strip().lower() if isinstance(domain_arg, str) and domain_arg.strip() else None
+                primary.gateway._check_cooldown(api_key=api_key, scope=scope if scope == "edb" else None)
                 return False
             except SearchError:
                 return True
@@ -390,9 +405,6 @@ class FinanceRouterGateway:
         for src in self.sources:
             if src.source_id != failed_source_id and self._is_source_ready(src, domain_arg):
                 return src.source_id
-        for src in self.sources:
-            if src.source_id != failed_source_id:
-                return src.source_id
         return None
 
     def _pick_default_execute_source(self, domain_arg: Any) -> str:
@@ -404,33 +416,33 @@ class FinanceRouterGateway:
 
     def discover(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(arguments, dict):
-            raise SearchError("arguments must be a JSON object", retryable=False)
+            raise SearchError("arguments must be a JSON object", retryable=False, error_code="INVALID_ARGUMENT")
         question = arguments.get("question")
         if not isinstance(question, str) or not question.strip():
-            raise SearchError("question must be a non-empty string", retryable=False)
+            raise SearchError("question must be a non-empty string", retryable=False, error_code="INVALID_ARGUMENT")
         clean_question = question.strip()
 
         top_k = arguments.get("top_k", 5)
         if top_k is not None:
             if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= 10:
-                raise SearchError("top_k must be an integer between 1 and 10", retryable=False)
+                raise SearchError("top_k must be an integer between 1 and 10", retryable=False, error_code="INVALID_ARGUMENT")
 
         refresh = arguments.get("refresh", False)
         if not isinstance(refresh, bool):
-            raise SearchError("refresh must be a boolean", retryable=False)
+            raise SearchError("refresh must be a boolean", retryable=False, error_code="INVALID_ARGUMENT")
 
         if not self.sources:
-            raise SearchError("No finance provider is configured", retryable=False)
+            raise SearchError("No finance provider is configured", retryable=False, error_code="BLOCKED_RUNTIME")
 
         raw_source = arguments.get("source")
         explicit_source = False
         if raw_source is not None:
             if not isinstance(raw_source, str) or not raw_source.strip():
-                raise SearchError("source must be a non-empty string", retryable=False)
+                raise SearchError("source must be a non-empty string", retryable=False, error_code="INVALID_ARGUMENT")
             target_id = raw_source.strip().lower()
             if target_id not in self.source_map:
                 available = ", ".join(self.source_map.keys())
-                raise SearchError(f"Unknown finance source '{target_id}'. Available: {available}", retryable=False)
+                raise SearchError(f"Unknown finance source '{target_id}'. Available: {available}", retryable=False, error_code="INVALID_ARGUMENT")
             candidate_sources = [self.source_map[target_id]]
             explicit_source = True
         else:
@@ -455,6 +467,19 @@ class FinanceRouterGateway:
                 )
 
                 if src.mode == "remote_mcp_v3":
+                    if not explicit_source:
+                        intent_candidates = _match_intent_candidates(clean_question)
+                        explicit_edb_domain = isinstance(raw_domain, str) and raw_domain.strip().lower() == "edb"
+                        if explicit_edb_domain or (intent_candidates and "edb" in intent_candidates):
+                            is_scope_avail = getattr(src.gateway, "is_scope_available", None)
+                            if callable(is_scope_avail) and not is_scope_avail("edb"):
+                                failures.append(
+                                    {
+                                        "source": src.source_id,
+                                        "reason": "Wind scope 'edb' is in quota cooldown (other Wind tools remain available)",
+                                    }
+                                )
+                                continue
                     wind_args: dict[str, Any] = {"question": clean_question}
                     if top_k is not None:
                         wind_args["top_k"] = top_k
@@ -521,7 +546,7 @@ class FinanceRouterGateway:
                     if isinstance(raw_domain, str) and raw_domain.strip() and raw_domain.strip() != eff_domain:
                         payload["mapped_from_domain"] = raw_domain.strip()
                 else:
-                    raise SearchError(f"Unsupported finance mode: {src.mode}", retryable=False)
+                    raise SearchError(f"Unsupported finance mode: {src.mode}", retryable=False, error_code="BLOCKED_RUNTIME")
 
                 if failures and not explicit_source:
                     first_reason = failures[0]["reason"]
@@ -538,24 +563,24 @@ class FinanceRouterGateway:
                     raise
 
         detail = "; ".join(f"{item['source']}: {item['reason']}" for item in failures)
-        raise SearchError(f"No finance provider was available ({detail}).", retryable=False)
+        raise SearchError(f"No finance provider was available ({detail}).", retryable=False, error_code="BLOCKED_RUNTIME")
 
     def execute(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(arguments, dict):
-            raise SearchError("arguments must be a JSON object", retryable=False)
+            raise SearchError("arguments must be a JSON object", retryable=False, error_code="INVALID_ARGUMENT")
         tool_name = arguments.get("tool_name")
         if not isinstance(tool_name, str) or not tool_name.strip():
-            raise SearchError("tool_name must be a non-empty string", retryable=False)
+            raise SearchError("tool_name must be a non-empty string", retryable=False, error_code="INVALID_ARGUMENT")
         clean_tool = tool_name.strip()
 
         tool_args = arguments.get("arguments", {})
         if tool_args is None:
             tool_args = {}
         elif not isinstance(tool_args, dict):
-            raise SearchError("arguments must be a JSON object", retryable=False)
+            raise SearchError("arguments must be a JSON object", retryable=False, error_code="INVALID_ARGUMENT")
 
         if not self.sources:
-            raise SearchError("No finance provider is configured", retryable=False)
+            raise SearchError("No finance provider is configured", retryable=False, error_code="BLOCKED_RUNTIME")
 
         raw_domain = arguments.get("domain")
         raw_source = arguments.get("source")
@@ -563,11 +588,11 @@ class FinanceRouterGateway:
             target_id = self._pick_default_execute_source(raw_domain)
         else:
             if not isinstance(raw_source, str) or not raw_source.strip():
-                raise SearchError("source must be a non-empty string", retryable=False)
+                raise SearchError("source must be a non-empty string", retryable=False, error_code="INVALID_ARGUMENT")
             target_id = raw_source.strip().lower()
             if target_id not in self.source_map:
                 available = ", ".join(self.source_map.keys())
-                raise SearchError(f"Unknown finance source '{target_id}'. Available: {available}", retryable=False)
+                raise SearchError(f"Unknown finance source '{target_id}'. Available: {available}", retryable=False, error_code="INVALID_ARGUMENT")
 
         target = self.source_map[target_id]
         eff_domain: str | None = None
@@ -615,23 +640,41 @@ class FinanceRouterGateway:
                     "tool_name": res.get("tool_name", clean_tool),
                     "result": res.get("result"),
                 }
-            raise SearchError(f"Unsupported finance mode: {target.mode}", retryable=False)
+            raise SearchError(f"Unsupported finance mode: {target.mode}", retryable=False, error_code="BLOCKED_RUNTIME")
         except SearchError as exc:
-            backup_id = self._pick_backup_source(target.source_id, raw_domain)
-            if backup_id and _is_source_unavailability_error(exc):
+            err_code = getattr(exc, "error_code", None)
+            sub_scope = getattr(exc, "cooldown_scope", None)
+            backup_domain = sub_scope or eff_domain or raw_domain
+            backup_id = self._pick_backup_source(target.source_id, backup_domain)
+            if _is_source_unavailability_error(exc):
                 reason_short = str(exc)[:600]
+                if backup_id:
+                    domain_tip = f", domain='{sub_scope}'" if sub_scope else ""
+                    raise SearchError(
+                        f"Source [{target.source_id}] unavailable ({reason_short}). "
+                        f"Call finance_discover (or specify source='{backup_id}'{domain_tip}) to switch to backup [{backup_id}], then retry finance_execute.",
+                        retryable=exc.retryable,
+                        status=exc.status,
+                        error_code=err_code,
+                        cooldown_scope=sub_scope,
+                        retry_after=getattr(exc, "retry_after", None),
+                    ) from exc
                 raise SearchError(
                     f"Source [{target.source_id}] unavailable ({reason_short}). "
-                    f"Call finance_discover (or specify source='{backup_id}') to switch to backup [{backup_id}], then retry finance_execute.",
+                    "No healthy backup finance source is currently available.",
                     retryable=exc.retryable,
                     status=exc.status,
+                    error_code=err_code,
+                    cooldown_scope=sub_scope,
+                    retry_after=getattr(exc, "retry_after", None),
                 ) from exc
-            if backup_id and "PERMISSION_DENIED" in str(exc):
+            if backup_id and (err_code == "PERMISSION_DENIED" or "PERMISSION_DENIED" in str(exc)):
                 raise SearchError(
                     f"{str(exc)[:600]} (Note: your API key is valid, only this {target.source_id} tool lacks permission; "
                     f"you may query backup source '{backup_id}' via finance_discover with source='{backup_id}' if needed.)",
                     retryable=False,
                     status=exc.status,
+                    error_code="PERMISSION_DENIED",
                 ) from exc
             raise
 

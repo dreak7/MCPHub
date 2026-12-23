@@ -217,7 +217,19 @@ class McpServer:
             # SearchError messages are deliberately sanitized by the gateway.
             err_msg = str(exc)
             self.logger.warning("Gateway request failed: %s", err_msg[:1000])
-            err_payload = {"error": "Tool request failed", "code": -1, "message": err_msg[:1500], "isError": True}
+            err_payload: dict[str, Any] = {
+                "error": "Tool request failed",
+                "code": -1,
+                "message": err_msg[:1500],
+                "isError": True,
+            }
+            err_code = getattr(exc, "error_code", None)
+            if err_code:
+                err_payload["error_code"] = err_code
+                err_payload["retryable"] = bool(getattr(exc, "retryable", False))
+            retry_after = getattr(exc, "retry_after", None)
+            if retry_after is not None:
+                err_payload["retry_after"] = retry_after
             err_encoded = json.dumps(err_payload, ensure_ascii=False)
             return self._result(request_id, {"content": [{"type": "text", "text": err_encoded}], "structuredContent": err_payload, "isError": True})
         except Exception as exc:
